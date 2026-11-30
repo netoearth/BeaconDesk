@@ -3,7 +3,13 @@
   "private": true,
   "version": "1.0.0",
   "description": "单用户优先的个人情报搜集与 AI 资讯分析系统",
-  "author": "BeaconDesk",
+  "homepage": "https://github.com/beacondesk/beacon-desk",
+  "author": "BeaconDesk <support@beacondesk.app>",
+  "desktopName": "beacon-desk.desktop",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -13,7 +19,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/core/*.test.ts",
+    "test": "tsx --test src/core/core.test.ts",
     "desktop:build": "node scripts/build-desktop.mjs",
     "desktop:pack": "npm run desktop:build && electron-builder --config electron-builder.yml --dir",
     "desktop:dist": "npm run desktop:build && electron-builder --config electron-builder.yml"
@@ -42,7 +48,7 @@
     "autoprefixer": "^10.4.21",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"

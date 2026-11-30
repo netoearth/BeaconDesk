@@ -47,9 +47,9 @@ git tag v1.0.0
 git push origin main --tags
 ```
 
-构建完成后，GitHub Releases 页面将自动产出：
-- **Windows (x64)**：`BeaconDesk-*-win-x64-nsis.exe`（安装程序）与 `BeaconDesk-*-win-x64-portable.exe`（绿色免安装版）
-- **macOS (arm64 / x64)**：`BeaconDesk-*-mac-arm64.dmg`、`BeaconDesk-*-mac-x64.dmg` 与 `.zip`
-- **Linux (x64)**：`BeaconDesk-*-linux-x64.AppImage` 与 `BeaconDesk-*-linux-x64.deb`
+构建完成后，GitHub Releases 页面将自动产出（均含免安装版）：
+- **Windows (x64)**：`BeaconDesk-*-win-x64-setup.exe`（安装版）、`BeaconDesk-*-win-x64-portable.exe`（单文件免安装版）与 `BeaconDesk-*-win-x64-portable.zip`（绿色免安装压缩包）
+- **macOS (arm64 / x64)**：`BeaconDesk-*-mac-arm64.dmg` / `BeaconDesk-*-mac-x64.dmg`（安装镜像）与 `.zip`（免安装 `.app` 压缩包）
+- **Linux (x64)**：`BeaconDesk-*-linux-x64.AppImage`（单文件免安装）、`BeaconDesk-*-linux-x64.tar.gz`（免安装压缩包）与 `BeaconDesk-*-linux-x64.deb`（安装包）
 
 也可以在 GitHub 仓库的 **Actions → Build & Release Desktop Clients → Run workflow** 手动触发三平台预编译测试。
