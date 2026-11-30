@@ -1,0 +1,310 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  canonicalizeUrl,
+  isBlockedIpOrHost,
+  validateExternalFetchUrl,
+  stripHtmlToCleanText,
+  estimateReadingTimeMinutes,
+} from './urlAndSanitize';
+import {
+  computeContentHash,
+  computeSimHash,
+  hammingDistanceHex64,
+  findDuplicateMatch,
+} from './dedup';
+import {
+  DEFAULT_RANKING_WEIGHTS,
+  scoreIntelItem,
+  rerankWithDiversity,
+  applyFeedbackToProfile,
+} from './ranking';
+import { searchIntelItems } from './search';
+import {
+  extractJsonFromLlmText,
+  maskSecret,
+  parseOpmlFeeds,
+  validateLlmBaseUrl,
+} from './llmConfig';
+import type { IntelItem, InterestProfile } from './types';
+
+test('canonicalizeUrl removes tracking query params and enforces http/https', () => {
+  assert.equal(
+    canonicalizeUrl('https://Example.COM/article/?utm_source=hn&ref=123&id=42#section'),
+    'https://example.com/article?id=42'
+  );
+  assert.equal(canonicalizeUrl('javascript:alert(1)'), '');
+  assert.equal(canonicalizeUrl('file:///etc/passwd'), '');
+});
+
+test('SSRF blocker rejects loopback, private RFC1918, metadata IPs, and allows public hosts', () => {
+  assert.equal(isBlockedIpOrHost('127.0.0.1'), true);
+  assert.equal(isBlockedIpOrHost('localhost'), true);
+  assert.equal(isBlockedIpOrHost('10.24.1.5'), true);
+  assert.equal(isBlockedIpOrHost('172.16.0.1'), true);
+  assert.equal(isBlockedIpOrHost('192.168.1.10'), true);
+  assert.equal(isBlockedIpOrHost('169.254.169.254'), true);
+  assert.equal(isBlockedIpOrHost('::1'), true);
+  assert.equal(isBlockedIpOrHost('hnrss.org'), false);
+
+  assert.equal(validateExternalFetchUrl('http://127.0.0.1:8080/feed').ok, false);
+  assert.equal(validateExternalFetchUrl('https://hnrss.org/frontpage').ok, true);
+});
+
+test('HTML stripping and reading time estimator work for CN and EN content', () => {
+  const clean = stripHtmlToCleanText(
+    '<div><script>evil()</script><p>Hello <b>World</b> &amp; AI</p></div>'
+  );
+  assert.equal(clean, 'Hello World & AI');
+  assert.equal(estimateReadingTimeMinutes('人工智能 '.repeat(220)), 3);
+});
+
+test('3-layer deduplication catches canonical URL, content hash, and SimHash near-duplicates', () => {
+  const existing = [
+    {
+      id: 'item-1',
+      sourceId: 'src-hn',
+      externalId: 'hn-100',
+      canonicalUrl: 'https://openai.com/blog/agent-sdk',
+      title: 'OpenAI Releases Next-Gen Agent SDK for Multi-Tool Workflows',
+      contentHash: computeContentHash(
+        'OpenAI Releases Next-Gen Agent SDK for Multi-Tool Workflows',
+        'Today OpenAI announced a new Agent SDK supporting structured outputs and tool tracing.'
+      ),
+      simhash: computeSimHash(
+        'OpenAI Releases Next-Gen Agent SDK for Multi-Tool Workflows Today OpenAI announced a new Agent SDK supporting structured outputs and tool tracing.'
+      ),
+      clusterId: 'cluster-1',
+    },
+  ];
+
+  // Exact canonical URL with utm_source stripped
+  const urlDup = findDuplicateMatch(
+    {
+      sourceId: 'src-feedly',
+      sourceName: 'Feedly',
+      sourceType: 'feedly',
+      externalId: 'fl-999',
+      url: 'https://openai.com/blog/agent-sdk?utm_source=feedly',
+      title: 'OpenAI Agent SDK Launch',
+      cleanContent: 'Different short blurb',
+      fetchedAt: '2026-11-30T08:00:00Z',
+    },
+    existing
+  );
+  assert.equal(urlDup.matched, true);
+  if (urlDup.matched) assert.equal(urlDup.reason, 'canonical_url');
+
+  // Near-duplicate via SimHash across different URLs
+  const simDup = findDuplicateMatch(
+    {
+      sourceId: 'src-x',
+      sourceName: 'X',
+      sourceType: 'x',
+      externalId: 'x-555',
+      url: 'https://x.com/user/status/555',
+      title: 'OpenAI Releases Next-Gen Agent SDK for Multi-Tool Workflows!',
+      cleanContent:
+        'Today OpenAI announced a new Agent SDK supporting structured outputs and tool tracing across production apps.',
+      fetchedAt: '2026-11-30T08:05:00Z',
+    },
+    existing,
+    14
+  );
+  assert.equal(simDup.matched, true);
+  assert.ok(hammingDistanceHex64(existing[0].simhash, simDup.simhash) <= 14);
+
+  // Completely unrelated item should not match
+  const distinct = findDuplicateMatch(
+    {
+      sourceId: 'src-ft',
+      sourceName: 'FT',
+      sourceType: 'rss',
+      externalId: 'ft-1',
+      url: 'https://ft.com/fed-rates-2026',
+      title: 'Federal Reserve Signals Cautious Rate Path Amid Cooling Inflation',
+      cleanContent: 'Central bank governors discussed treasury yields and labor market stability.',
+      fetchedAt: '2026-11-30T08:10:00Z',
+    },
+    existing
+  );
+  assert.equal(distinct.matched, false);
+});
+
+test('8-factor scoring, MMR diversity, and feedback learning behave deterministically', () => {
+  const profile: InterestProfile = {
+    topicWeights: { 'AI/Agent': 0.95, '财经/美股': 0.6 },
+    sourceWeights: { 'Hacker News': 0.85 },
+    negativeTopics: ['娱乐八卦'],
+    trackedTopics: ['Agent'],
+  };
+
+  const nowMs = Date.parse('2026-11-30T08:00:00Z');
+  const highScore = scoreIntelItem(
+    {
+      publishedAt: '2026-11-30T07:30:00Z',
+      topics: ['Agent', 'LLM'],
+      primaryCategory: 'AI/大模型',
+      title: 'Deep Dive: Multi-Agent Memory Architectures in 2026',
+      sourceName: 'Hacker News',
+      qualityScore: 0.9,
+      duplicateSources: [],
+      rating: null,
+    },
+    profile,
+    DEFAULT_RANKING_WEIGHTS,
+    { nowMs }
+  );
+
+  const clickbaitNegScore = scoreIntelItem(
+    {
+      publishedAt: '2026-11-26T07:30:00Z',
+      topics: ['娱乐八卦'],
+      primaryCategory: '其他',
+      title: '震惊！！万万没想到！！',
+      sourceName: 'Unknown',
+      qualityScore: 0.3,
+      duplicateSources: [],
+      rating: -1,
+    },
+    profile,
+    DEFAULT_RANKING_WEIGHTS,
+    { nowMs }
+  );
+
+  assert.ok(highScore > clickbaitNegScore);
+  assert.ok(highScore >= 0.7);
+
+  const updated = applyFeedbackToProfile(
+    profile,
+    { topics: ['Agent'], primaryCategory: 'AI/大模型', sourceName: 'Hacker News' },
+    'useful'
+  );
+  assert.ok(updated.topicWeights['AI/Agent'] >= profile.topicWeights['AI/Agent']);
+  assert.ok(updated.sourceWeights['Hacker News'] > profile.sourceWeights['Hacker News']);
+
+  const mockItems = Array.from({ length: 7 }, (_, i) => ({
+    id: `i-${i}`,
+    sourceId: 'same-source',
+    sourceName: 'Same',
+    sourceType: 'rss' as const,
+    externalId: `e-${i}`,
+    url: `https://example.com/${i}`,
+    canonicalUrl: `https://example.com/${i}`,
+    title: `Item ${i}`,
+    author: 'Author',
+    publishedAt: '2026-11-30T07:00:00Z',
+    fetchedAt: '2026-11-30T07:05:00Z',
+    language: 'zh',
+    contentType: 'article' as const,
+    rawContent: '',
+    cleanContent: '',
+    summary: '',
+    keyPoints: [],
+    categories: [],
+    primaryCategory: 'AI/大模型',
+    topics: [],
+    entities: [],
+    whyRecommended: '',
+    readingTimeMin: 3,
+    contentHash: '',
+    simhash: '',
+    clusterId: `c-${i}`,
+    qualityScore: 0.8,
+    computedScore: 0.9 - i * 0.05,
+    status: 'ready' as const,
+    duplicateSources: [],
+    read: false,
+    saved: false,
+    hidden: false,
+    rating: null,
+    note: '',
+    readAt: null,
+  })) satisfies IntelItem[];
+
+  const reranked = rerankWithDiversity(mockItems, 3, 2);
+  assert.equal(reranked.length, 7);
+});
+
+test('Hybrid search finds matching items by keyword and semantic similarity', () => {
+  const items: IntelItem[] = [
+    {
+      id: '1',
+      sourceId: 's1',
+      sourceName: 'HN',
+      sourceType: 'rss',
+      externalId: '1',
+      url: 'https://a.com/1',
+      canonicalUrl: 'https://a.com/1',
+      title: 'Production RAG Systems with Hybrid Vector Search',
+      author: 'Alice',
+      publishedAt: '2026-11-30T07:00:00Z',
+      fetchedAt: '2026-11-30T07:05:00Z',
+      language: 'en',
+      contentType: 'article',
+      rawContent: '',
+      cleanContent: 'Combining BM25 and dense embeddings improves retrieval precision.',
+      summary: '结合 BM25 与向量检索提升 RAG 准确率。',
+      keyPoints: [],
+      categories: [],
+      primaryCategory: 'AI/大模型',
+      topics: ['RAG', 'Vector Search'],
+      entities: [],
+      whyRecommended: '',
+      readingTimeMin: 5,
+      contentHash: '',
+      simhash: '',
+      clusterId: 'c1',
+      qualityScore: 0.9,
+      computedScore: 0.88,
+      status: 'ready',
+      duplicateSources: [],
+      read: false,
+      saved: false,
+      hidden: false,
+      rating: null,
+      note: '',
+      readAt: null,
+    },
+  ];
+
+  const hits = searchIntelItems(items, 'RAG embeddings', { mode: 'hybrid' });
+  assert.equal(hits.length, 1);
+  assert.ok(hits[0].combinedScore > 0.3);
+});
+
+test('LLM config validation, DeepSeek reasoning JSON extraction, secret masking, and OPML parsing', () => {
+  // DeepSeek / Qwen public endpoints valid, private SSRF endpoints blocked
+  assert.equal(validateLlmBaseUrl('deepseek', 'https://api.deepseek.com/v1/').ok, true);
+  assert.equal(validateLlmBaseUrl('custom', 'http://169.254.169.254/v1').ok, false);
+  assert.equal(validateLlmBaseUrl('custom', 'http://127.0.0.1:8080/v1').ok, false);
+  // Ollama explicitly permits local loopback
+  assert.equal(validateLlmBaseUrl('ollama', 'http://127.0.0.1:11434/v1').ok, true);
+
+  // Extract JSON wrapped in <think> and markdown fence
+  const rawDeepSeek = `<think>Analyzing the article...</think>\n\`\`\`json\n{"summary":"测试摘要","keyPoints":["要点1","要点2","要点3"],"readingTimeMin":4}\n\`\`\``;
+  const parsed = extractJsonFromLlmText<{ summary: string; keyPoints: string[]; readingTimeMin: number }>(rawDeepSeek);
+  assert.equal(parsed.summary, '测试摘要');
+  assert.equal(parsed.keyPoints.length, 3);
+  assert.equal(parsed.readingTimeMin, 4);
+
+  // Masking hides middle of key
+  assert.equal(maskSecret('sk-1234567890abcdef'), 'sk-1****cdef');
+  assert.equal(maskSecret(''), '');
+
+  // OPML parsing extracts valid external feeds and ignores internal/SSRF feeds
+  const opml = `<?xml version="1.0" encoding="UTF-8"?>
+  <opml version="2.0">
+    <body>
+      <outline text="AI/大模型" title="AI/大模型">
+        <outline type="rss" text="阮一峰的网络日志" xmlUrl="https://www.ruanyifeng.com/blog/atom.xml" />
+        <outline type="rss" text="Blocked Internal" xmlUrl="http://127.0.0.1/feed.xml" />
+      </outline>
+    </body>
+  </opml>`;
+  const feeds = parseOpmlFeeds(opml);
+  assert.equal(feeds.length, 1);
+  assert.equal(feeds[0].title, '阮一峰的网络日志');
+  assert.equal(feeds[0].category, 'AI/大模型');
+});
+

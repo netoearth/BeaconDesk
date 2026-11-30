@@ -1,0 +1,810 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { computeDeterministicEmbedding } from '../core/search';
+import type {
+  AppSettings,
+  ConnectorCredentialsStatus,
+  DailyDigest,
+  EmbeddingMode,
+  IntelItem,
+  IntelSource,
+  InterestProfile,
+  JobRecord,
+  LlmConfigPublic,
+  LlmProviderId,
+  NotificationConfig,
+  RankingWeights,
+} from '../core/types';
+import { LLM_PROVIDER_PRESETS, maskSecret } from '../core/llmConfig';
+import { decryptSecret, encryptSecret } from './cryptoVault';
+import {
+  createSeedDigest,
+  createSeedItems,
+  createSeedJobs,
+  createSeedSources,
+  DEFAULT_APP_SETTINGS,
+  DEFAULT_INTEREST_PROFILE,
+  DEFAULT_RANKING_WEIGHTS,
+} from './seed';
+
+export function getDataDir(): string {
+  const configured = process.env.BEACON_DATA_DIR?.trim();
+  return configured ? path.resolve(configured) : path.resolve(process.cwd(), 'data');
+}
+
+export function getDbPath(): string {
+  return path.join(getDataDir(), 'intel.db');
+}
+
+let dbInstance: DatabaseSync | null = null;
+
+export function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+  const dataDir = getDataDir();
+  const dbPath = getDbPath();
+  fs.mkdirSync(dataDir, { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  initSchema(db);
+  seedIfEmpty(db);
+  dbInstance = db;
+  return db;
+}
+
+function initSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sources (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      config TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      schedule TEXT NOT NULL DEFAULT '*/15 * * * *',
+      priority INTEGER NOT NULL DEFAULT 3,
+      quality_rating REAL NOT NULL DEFAULT 0.8,
+      cursor TEXT,
+      last_sync_at TEXT,
+      last_error TEXT,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS items (
+      id TEXT PRIMARY KEY,
+      source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+      source_name TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      url TEXT NOT NULL,
+      canonical_url TEXT NOT NULL,
+      title TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT '',
+      published_at TEXT NOT NULL,
+      fetched_at TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'en',
+      content_type TEXT NOT NULL DEFAULT 'article',
+      raw_content TEXT NOT NULL DEFAULT '',
+      clean_content TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL DEFAULT '',
+      key_points TEXT NOT NULL DEFAULT '[]',
+      categories TEXT NOT NULL DEFAULT '[]',
+      primary_category TEXT NOT NULL DEFAULT '其他',
+      topics TEXT NOT NULL DEFAULT '[]',
+      entities TEXT NOT NULL DEFAULT '[]',
+      why_recommended TEXT NOT NULL DEFAULT '',
+      reading_time_min INTEGER NOT NULL DEFAULT 3,
+      content_hash TEXT NOT NULL DEFAULT '',
+      simhash TEXT NOT NULL DEFAULT '0000000000000000',
+      cluster_id TEXT NOT NULL,
+      quality_score REAL NOT NULL DEFAULT 0.75,
+      computed_score REAL NOT NULL DEFAULT 0.75,
+      status TEXT NOT NULL DEFAULT 'ready',
+      duplicate_sources TEXT NOT NULL DEFAULT '[]',
+      UNIQUE (source_id, external_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_items_published ON items (published_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_items_score ON items (computed_score DESC);
+    CREATE INDEX IF NOT EXISTS idx_items_cluster ON items (cluster_id);
+    CREATE INDEX IF NOT EXISTS idx_items_canonical ON items (canonical_url);
+
+    CREATE TABLE IF NOT EXISTS user_item_state (
+      item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+      read INTEGER NOT NULL DEFAULT 0,
+      saved INTEGER NOT NULL DEFAULT 0,
+      hidden INTEGER NOT NULL DEFAULT 0,
+      rating INTEGER,
+      note TEXT NOT NULL DEFAULT '',
+      read_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS item_embeddings (
+      item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+      embedding TEXT NOT NULL,
+      model TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jobs (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      source_id TEXT,
+      source_name TEXT,
+      status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 1,
+      items_fetched INTEGER NOT NULL DEFAULT 0,
+      items_new INTEGER NOT NULL DEFAULT 0,
+      items_deduped INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS digests (
+      id TEXT PRIMARY KEY,
+      period_start TEXT NOT NULL,
+      period_end TEXT NOT NULL,
+      generated_at TEXT NOT NULL,
+      content TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS llm_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      day TEXT NOT NULL,
+      month TEXT NOT NULL,
+      model TEXT NOT NULL,
+      tokens INTEGER NOT NULL,
+      cost_usd REAL NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+}
+
+function seedIfEmpty(db: DatabaseSync): void {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM sources').get() as { cnt: number };
+  if (row.cnt > 0) return;
+
+  const sources = createSeedSources();
+  for (const s of sources) {
+    insertSource(db, s);
+  }
+
+  const items = createSeedItems();
+  for (const it of items) {
+    insertItem(db, it);
+    const vec = computeDeterministicEmbedding(`${it.title} ${it.summary} ${it.topics.join(' ')}`);
+    saveEmbedding(db, it.id, vec, 'local-deterministic-64d');
+  }
+
+  const digest = createSeedDigest(items);
+  insertDigest(db, digest);
+
+  for (const job of createSeedJobs()) {
+    insertJob(db, job);
+  }
+
+  setSetting(db, 'interest_profile', DEFAULT_INTEREST_PROFILE);
+  setSetting(db, 'ranking_weights', DEFAULT_RANKING_WEIGHTS);
+  setSetting(db, 'app_settings', DEFAULT_APP_SETTINGS);
+}
+
+export function resetToSeedData(): void {
+  const db = getDb();
+  db.exec('DELETE FROM user_item_state; DELETE FROM item_embeddings; DELETE FROM items; DELETE FROM sources; DELETE FROM jobs; DELETE FROM digests; DELETE FROM llm_usage;');
+  const sources = createSeedSources();
+  for (const s of sources) insertSource(db, s);
+  const items = createSeedItems();
+  for (const it of items) {
+    insertItem(db, it);
+    const vec = computeDeterministicEmbedding(`${it.title} ${it.summary} ${it.topics.join(' ')}`);
+    saveEmbedding(db, it.id, vec, 'local-deterministic-64d');
+  }
+  insertDigest(db, createSeedDigest(items));
+  for (const job of createSeedJobs()) insertJob(db, job);
+  setSetting(db, 'interest_profile', DEFAULT_INTEREST_PROFILE);
+  setSetting(db, 'ranking_weights', DEFAULT_RANKING_WEIGHTS);
+}
+
+export function insertSource(db: DatabaseSync, s: IntelSource): void {
+  db.prepare(
+    `INSERT INTO sources (id, type, name, category, config, enabled, schedule, priority, quality_rating, cursor, last_sync_at, last_error, consecutive_failures, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    s.id,
+    s.type,
+    s.name,
+    s.category,
+    JSON.stringify(s.config),
+    s.enabled ? 1 : 0,
+    s.schedule,
+    s.priority,
+    s.qualityRating,
+    s.cursor,
+    s.lastSyncAt,
+    s.lastError,
+    s.consecutiveFailures,
+    s.createdAt
+  );
+}
+
+export function listSources(db: DatabaseSync): IntelSource[] {
+  const rows = db.prepare('SELECT * FROM sources ORDER BY priority DESC, created_at ASC').all() as Array<
+    Record<string, unknown>
+  >;
+  const counts = db
+    .prepare(
+      `SELECT i.source_id,
+              COUNT(*) AS total_count,
+              SUM(CASE WHEN COALESCE(u.read, 0) = 0 AND COALESCE(u.hidden, 0) = 0 THEN 1 ELSE 0 END) AS unread_count
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       GROUP BY i.source_id`
+    )
+    .all() as Array<{ source_id: string; total_count: number; unread_count: number }>;
+
+  const countMap = new Map(counts.map((c) => [c.source_id, c]));
+
+  return rows.map((r) => {
+    const id = String(r.id);
+    const c = countMap.get(id);
+    return {
+      id,
+      type: String(r.type) as IntelSource['type'],
+      name: String(r.name),
+      category: String(r.category),
+      config: JSON.parse(String(r.config || '{}')),
+      enabled: Boolean(r.enabled),
+      schedule: String(r.schedule),
+      priority: Number(r.priority),
+      qualityRating: Number(r.quality_rating),
+      cursor: r.cursor ? String(r.cursor) : null,
+      lastSyncAt: r.last_sync_at ? String(r.last_sync_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+      consecutiveFailures: Number(r.consecutive_failures),
+      createdAt: String(r.created_at),
+      itemCount: c?.total_count ?? 0,
+      unreadCount: c?.unread_count ?? 0,
+    };
+  });
+}
+
+export function getSourceById(db: DatabaseSync, id: string): IntelSource | null {
+  return listSources(db).find((s) => s.id === id) ?? null;
+}
+
+export function insertItem(db: DatabaseSync, it: IntelItem): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO items (
+      id, source_id, source_name, source_type, external_id, url, canonical_url,
+      title, author, published_at, fetched_at, language, content_type,
+      raw_content, clean_content, summary, key_points, categories, primary_category,
+      topics, entities, why_recommended, reading_time_min, content_hash, simhash,
+      cluster_id, quality_score, computed_score, status, duplicate_sources
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    it.id,
+    it.sourceId,
+    it.sourceName,
+    it.sourceType,
+    it.externalId,
+    it.url,
+    it.canonicalUrl,
+    it.title,
+    it.author,
+    it.publishedAt,
+    it.fetchedAt,
+    it.language,
+    it.contentType,
+    it.rawContent,
+    it.cleanContent,
+    it.summary,
+    JSON.stringify(it.keyPoints),
+    JSON.stringify(it.categories),
+    it.primaryCategory,
+    JSON.stringify(it.topics),
+    JSON.stringify(it.entities),
+    it.whyRecommended,
+    it.readingTimeMin,
+    it.contentHash,
+    it.simhash,
+    it.clusterId,
+    it.qualityScore,
+    it.computedScore,
+    it.status,
+    JSON.stringify(it.duplicateSources)
+  );
+
+  db.prepare(
+    `INSERT OR IGNORE INTO user_item_state (item_id, read, saved, hidden, rating, note, read_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    it.id,
+    it.read ? 1 : 0,
+    it.saved ? 1 : 0,
+    it.hidden ? 1 : 0,
+    it.rating,
+    it.note,
+    it.readAt,
+    new Date().toISOString()
+  );
+}
+
+function rowToItem(r: Record<string, unknown>): IntelItem {
+  return {
+    id: String(r.id),
+    sourceId: String(r.source_id),
+    sourceName: String(r.source_name),
+    sourceType: String(r.source_type) as IntelItem['sourceType'],
+    externalId: String(r.external_id),
+    url: String(r.url),
+    canonicalUrl: String(r.canonical_url),
+    title: String(r.title),
+    author: String(r.author || ''),
+    publishedAt: String(r.published_at),
+    fetchedAt: String(r.fetched_at),
+    language: String(r.language || 'en'),
+    contentType: String(r.content_type) as IntelItem['contentType'],
+    rawContent: String(r.raw_content || ''),
+    cleanContent: String(r.clean_content || ''),
+    summary: String(r.summary || ''),
+    keyPoints: JSON.parse(String(r.key_points || '[]')),
+    categories: JSON.parse(String(r.categories || '[]')),
+    primaryCategory: String(r.primary_category || '其他'),
+    topics: JSON.parse(String(r.topics || '[]')),
+    entities: JSON.parse(String(r.entities || '[]')),
+    whyRecommended: String(r.why_recommended || ''),
+    readingTimeMin: Number(r.reading_time_min || 3),
+    contentHash: String(r.content_hash || ''),
+    simhash: String(r.simhash || ''),
+    clusterId: String(r.cluster_id),
+    qualityScore: Number(r.quality_score || 0.75),
+    computedScore: Number(r.computed_score || 0.75),
+    status: String(r.status || 'ready') as IntelItem['status'],
+    duplicateSources: JSON.parse(String(r.duplicate_sources || '[]')),
+    read: Boolean(r.read),
+    saved: Boolean(r.saved),
+    hidden: Boolean(r.hidden),
+    rating: r.rating === null || r.rating === undefined ? null : Number(r.rating),
+    note: String(r.note || ''),
+    readAt: r.read_at ? String(r.read_at) : null,
+  };
+}
+
+export function listAllItems(db: DatabaseSync): IntelItem[] {
+  const rows = db
+    .prepare(
+      `SELECT i.*, COALESCE(u.read, 0) AS read, COALESCE(u.saved, 0) AS saved,
+              COALESCE(u.hidden, 0) AS hidden, u.rating, COALESCE(u.note, '') AS note, u.read_at
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       ORDER BY i.computed_score DESC, i.published_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(rowToItem);
+}
+
+export function getItemById(db: DatabaseSync, id: string): IntelItem | null {
+  const r = db
+    .prepare(
+      `SELECT i.*, COALESCE(u.read, 0) AS read, COALESCE(u.saved, 0) AS saved,
+              COALESCE(u.hidden, 0) AS hidden, u.rating, COALESCE(u.note, '') AS note, u.read_at
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE i.id = ?`
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  return r ? rowToItem(r) : null;
+}
+
+export function updateItemState(
+  db: DatabaseSync,
+  itemId: string,
+  patch: Partial<{ read: boolean; saved: boolean; hidden: boolean; rating: number | null; note: string }>
+): IntelItem | null {
+  const existing = getItemById(db, itemId);
+  if (!existing) return null;
+  const now = new Date().toISOString();
+  const nextRead = patch.read ?? existing.read;
+  const nextSaved = patch.saved ?? existing.saved;
+  const nextHidden = patch.hidden ?? existing.hidden;
+  const nextRating = patch.rating !== undefined ? patch.rating : existing.rating;
+  const nextNote = patch.note !== undefined ? patch.note : existing.note;
+  const nextReadAt = nextRead && !existing.read ? now : nextRead ? existing.readAt : null;
+
+  db.prepare(
+    `INSERT INTO user_item_state (item_id, read, saved, hidden, rating, note, read_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(item_id) DO UPDATE SET
+       read = excluded.read,
+       saved = excluded.saved,
+       hidden = excluded.hidden,
+       rating = excluded.rating,
+       note = excluded.note,
+       read_at = excluded.read_at,
+       updated_at = excluded.updated_at`
+  ).run(itemId, nextRead ? 1 : 0, nextSaved ? 1 : 0, nextHidden ? 1 : 0, nextRating, nextNote, nextReadAt, now);
+
+  return getItemById(db, itemId);
+}
+
+export function saveEmbedding(db: DatabaseSync, itemId: string, embedding: number[], model: string): void {
+  db.prepare(
+    `INSERT INTO item_embeddings (item_id, embedding, model) VALUES (?, ?, ?)
+     ON CONFLICT(item_id) DO UPDATE SET embedding = excluded.embedding, model = excluded.model`
+  ).run(itemId, JSON.stringify(embedding), model);
+}
+
+export function loadEmbeddingsMap(db: DatabaseSync): Map<string, number[]> {
+  const rows = db.prepare('SELECT item_id, embedding FROM item_embeddings').all() as Array<{
+    item_id: string;
+    embedding: string;
+  }>;
+  const map = new Map<string, number[]>();
+  for (const r of rows) {
+    try {
+      map.set(r.item_id, JSON.parse(r.embedding));
+    } catch {
+      // ignore malformed
+    }
+  }
+  return map;
+}
+
+export function insertJob(db: DatabaseSync, job: JobRecord): void {
+  db.prepare(
+    `INSERT INTO jobs (id, type, source_id, source_name, status, attempts, items_fetched, items_new, items_deduped, duration_ms, error, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    job.id,
+    job.type,
+    job.sourceId,
+    job.sourceName,
+    job.status,
+    job.attempts,
+    job.itemsFetched,
+    job.itemsNew,
+    job.itemsDeduped,
+    job.durationMs,
+    job.error,
+    job.createdAt
+  );
+}
+
+export function listJobs(db: DatabaseSync, limit = 50): JobRecord[] {
+  const rows = db.prepare('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?').all(limit) as Array<
+    Record<string, unknown>
+  >;
+  return rows.map((r) => ({
+    id: String(r.id),
+    type: String(r.type) as JobRecord['type'],
+    sourceId: r.source_id ? String(r.source_id) : null,
+    sourceName: r.source_name ? String(r.source_name) : null,
+    status: String(r.status) as JobRecord['status'],
+    attempts: Number(r.attempts),
+    itemsFetched: Number(r.items_fetched),
+    itemsNew: Number(r.items_new),
+    itemsDeduped: Number(r.items_deduped),
+    durationMs: Number(r.duration_ms),
+    error: r.error ? String(r.error) : null,
+    createdAt: String(r.created_at),
+  }));
+}
+
+export function insertDigest(db: DatabaseSync, digest: DailyDigest): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO digests (id, period_start, period_end, generated_at, content) VALUES (?, ?, ?, ?, ?)`
+  ).run(digest.id, digest.periodStart, digest.periodEnd, digest.generatedAt, JSON.stringify(digest));
+}
+
+export function listDigests(db: DatabaseSync, limit = 14): DailyDigest[] {
+  const rows = db.prepare('SELECT content FROM digests ORDER BY generated_at DESC LIMIT ?').all(limit) as Array<{
+    content: string;
+  }>;
+  return rows.map((r) => JSON.parse(r.content) as DailyDigest);
+}
+
+export function getSetting<T>(db: DatabaseSync, key: string, fallback: T): T {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
+  if (!row) return fallback;
+  try {
+    return JSON.parse(row.value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function setSetting(db: DatabaseSync, key: string, value: unknown): void {
+  db.prepare(
+    `INSERT INTO settings (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+  ).run(key, JSON.stringify(value));
+}
+
+export function recordLlmUsage(db: DatabaseSync, model: string, tokens: number, costUsd: number): void {
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = now.toISOString().slice(0, 7);
+  db.prepare(
+    `INSERT INTO llm_usage (day, month, model, tokens, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(day, month, model, tokens, costUsd, now.toISOString());
+}
+
+export function getLlmUsageSummary(db: DatabaseSync): {
+  callsToday: number;
+  tokensMonth: number;
+  costMonthUsd: number;
+} {
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = now.toISOString().slice(0, 7);
+  const todayRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM llm_usage WHERE day = ?')
+    .get(day) as { cnt: number };
+  const monthRow = db
+    .prepare('SELECT COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost FROM llm_usage WHERE month = ?')
+    .get(month) as { tokens: number; cost: number };
+  return {
+    callsToday: todayRow.cnt,
+    tokensMonth: monthRow.tokens,
+    costMonthUsd: Math.round(monthRow.cost * 10000) / 10000,
+  };
+}
+
+export function getInterestProfile(db: DatabaseSync): InterestProfile {
+  return getSetting(db, 'interest_profile', DEFAULT_INTEREST_PROFILE);
+}
+
+export function getRankingWeights(db: DatabaseSync): RankingWeights {
+  return getSetting(db, 'ranking_weights', DEFAULT_RANKING_WEIGHTS);
+}
+
+export function getAppSettings(db: DatabaseSync): AppSettings {
+  return { ...DEFAULT_APP_SETTINGS, ...getSetting<Partial<AppSettings>>(db, 'app_settings', {}) };
+}
+
+export interface StoredLlmConfig {
+  provider: LlmProviderId;
+  baseUrl: string;
+  model: string;
+  fastModel: string;
+  temperature: number;
+  embeddingMode: EmbeddingMode;
+  embeddingModel: string;
+  encryptedApiKey: string;
+}
+
+export function getStoredLlmConfig(db: DatabaseSync): StoredLlmConfig {
+  const envProvider = (process.env.LLM_PROVIDER?.trim() as LlmProviderId) || undefined;
+  const hasGeminiEnv =
+    Boolean(process.env.GEMINI_API_KEY?.trim()) && process.env.GEMINI_API_KEY?.trim() !== 'MY_GEMINI_API_KEY';
+
+  const fallbackProvider: LlmProviderId = envProvider || (hasGeminiEnv ? 'gemini' : 'deepseek');
+  const preset = LLM_PROVIDER_PRESETS[fallbackProvider] || LLM_PROVIDER_PRESETS.deepseek;
+
+  const saved = getSetting<Partial<StoredLlmConfig> | null>(db, 'llm_config', null);
+  if (!saved) {
+    return {
+      provider: fallbackProvider,
+      baseUrl: process.env.LLM_BASE_URL?.trim() || preset.defaultBaseUrl,
+      model: process.env.LLM_MODEL?.trim() || preset.defaultModel,
+      fastModel: process.env.LLM_MODEL?.trim() || preset.defaultFastModel,
+      temperature: 0.2,
+      embeddingMode: hasGeminiEnv ? 'gemini' : 'local',
+      embeddingModel: hasGeminiEnv ? 'gemini-embedding-2' : preset.defaultEmbeddingModel,
+      encryptedApiKey: '',
+    };
+  }
+
+  return {
+    provider: saved.provider || fallbackProvider,
+    baseUrl: saved.baseUrl ?? preset.defaultBaseUrl,
+    model: saved.model ?? preset.defaultModel,
+    fastModel: saved.fastModel ?? saved.model ?? preset.defaultFastModel,
+    temperature: typeof saved.temperature === 'number' ? saved.temperature : 0.2,
+    embeddingMode: saved.embeddingMode || 'local',
+    embeddingModel: saved.embeddingModel || '',
+    encryptedApiKey: saved.encryptedApiKey || '',
+  };
+}
+
+export function getDecryptedLlmApiKey(db: DatabaseSync): { apiKey: string; source: 'ui_vault' | 'env' | 'none' } {
+  const cfg = getStoredLlmConfig(db);
+  const decrypted = cfg.encryptedApiKey ? decryptSecret(cfg.encryptedApiKey) : '';
+  if (decrypted) {
+    return { apiKey: decrypted, source: 'ui_vault' };
+  }
+  if (cfg.provider === 'gemini') {
+    const gem = process.env.GEMINI_API_KEY?.trim();
+    if (gem && gem !== 'MY_GEMINI_API_KEY') return { apiKey: gem, source: 'env' };
+  }
+  const envKey = process.env.LLM_API_KEY?.trim();
+  if (envKey) return { apiKey: envKey, source: 'env' };
+  return { apiKey: '', source: 'none' };
+}
+
+export function getPublicLlmConfig(db: DatabaseSync): LlmConfigPublic {
+  const cfg = getStoredLlmConfig(db);
+  const keyInfo = getDecryptedLlmApiKey(db);
+  return {
+    provider: cfg.provider,
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    fastModel: cfg.fastModel,
+    temperature: cfg.temperature,
+    embeddingMode: cfg.embeddingMode,
+    embeddingModel: cfg.embeddingModel,
+    hasApiKey: Boolean(keyInfo.apiKey),
+    maskedApiKey: keyInfo.source === 'ui_vault' ? maskSecret(keyInfo.apiKey) : '',
+    envFallbackAvailable: keyInfo.source === 'env',
+  };
+}
+
+export function saveLlmConfig(
+  db: DatabaseSync,
+  patch: Partial<{
+    provider: LlmProviderId;
+    baseUrl: string;
+    model: string;
+    fastModel: string;
+    temperature: number;
+    embeddingMode: EmbeddingMode;
+    embeddingModel: string;
+    apiKey: string;
+    clearApiKey: boolean;
+  }>
+): LlmConfigPublic {
+  const current = getStoredLlmConfig(db);
+  let encryptedApiKey = current.encryptedApiKey;
+  if (patch.clearApiKey) {
+    encryptedApiKey = '';
+  } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
+    encryptedApiKey = encryptSecret(patch.apiKey.trim());
+  }
+
+  const next: StoredLlmConfig = {
+    provider: patch.provider ?? current.provider,
+    baseUrl: patch.baseUrl !== undefined ? patch.baseUrl.trim() : current.baseUrl,
+    model: patch.model !== undefined ? patch.model.trim() : current.model,
+    fastModel: patch.fastModel !== undefined ? patch.fastModel.trim() : current.fastModel,
+    temperature: typeof patch.temperature === 'number' ? patch.temperature : current.temperature,
+    embeddingMode: patch.embeddingMode ?? current.embeddingMode,
+    embeddingModel: patch.embeddingModel !== undefined ? patch.embeddingModel.trim() : current.embeddingModel,
+    encryptedApiKey,
+  };
+  setSetting(db, 'llm_config', next);
+  return getPublicLlmConfig(db);
+}
+
+export interface StoredConnectorSecrets {
+  youtubeApiKey: string;
+  xBearerToken: string;
+  feedlyToken: string;
+  telegramBotToken: string;
+  emailUser: string;
+  emailPassword: string;
+}
+
+export function getConnectorSecrets(db: DatabaseSync): StoredConnectorSecrets {
+  const raw = getSetting<Partial<Record<keyof StoredConnectorSecrets, string>>>(db, 'connector_secrets', {});
+  return {
+    youtubeApiKey: decryptSecret(raw.youtubeApiKey || '') || process.env.YOUTUBE_API_KEY?.trim() || '',
+    xBearerToken: decryptSecret(raw.xBearerToken || '') || process.env.X_BEARER_TOKEN?.trim() || '',
+    feedlyToken: decryptSecret(raw.feedlyToken || '') || process.env.FEEDLY_ACCESS_TOKEN?.trim() || '',
+    telegramBotToken: decryptSecret(raw.telegramBotToken || '') || process.env.TELEGRAM_BOT_TOKEN?.trim() || '',
+    emailUser: raw.emailUser || process.env.IMAP_USER?.trim() || '',
+    emailPassword: decryptSecret(raw.emailPassword || '') || process.env.IMAP_PASSWORD?.trim() || '',
+  };
+}
+
+export function getConnectorCredentialsStatus(db: DatabaseSync): ConnectorCredentialsStatus {
+  const s = getConnectorSecrets(db);
+  return {
+    hasYoutubeApiKey: Boolean(s.youtubeApiKey),
+    hasXBearerToken: Boolean(s.xBearerToken),
+    hasFeedlyToken: Boolean(s.feedlyToken),
+    hasTelegramBotToken: Boolean(s.telegramBotToken),
+    emailUser: s.emailUser,
+    hasEmailPassword: Boolean(s.emailPassword),
+  };
+}
+
+export function saveConnectorSecrets(
+  db: DatabaseSync,
+  patch: Partial<StoredConnectorSecrets>
+): ConnectorCredentialsStatus {
+  const raw = getSetting<Partial<Record<keyof StoredConnectorSecrets, string>>>(db, 'connector_secrets', {});
+  const next = { ...raw };
+  if (typeof patch.youtubeApiKey === 'string') {
+    next.youtubeApiKey = patch.youtubeApiKey.trim() ? encryptSecret(patch.youtubeApiKey.trim()) : '';
+  }
+  if (typeof patch.xBearerToken === 'string') {
+    next.xBearerToken = patch.xBearerToken.trim() ? encryptSecret(patch.xBearerToken.trim()) : '';
+  }
+  if (typeof patch.feedlyToken === 'string') {
+    next.feedlyToken = patch.feedlyToken.trim() ? encryptSecret(patch.feedlyToken.trim()) : '';
+  }
+  if (typeof patch.telegramBotToken === 'string') {
+    next.telegramBotToken = patch.telegramBotToken.trim() ? encryptSecret(patch.telegramBotToken.trim()) : '';
+  }
+  if (typeof patch.emailUser === 'string') {
+    next.emailUser = patch.emailUser.trim();
+  }
+  if (typeof patch.emailPassword === 'string') {
+    next.emailPassword = patch.emailPassword.trim() ? encryptSecret(patch.emailPassword.trim()) : '';
+  }
+  setSetting(db, 'connector_secrets', next);
+  return getConnectorCredentialsStatus(db);
+}
+
+interface StoredNotificationConfig {
+  enabled: boolean;
+  webhookUrl: string;
+  telegramChatId: string;
+  encryptedTelegramBotToken: string;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  maxAlertsPerDay: number;
+}
+
+export function getNotificationConfig(db: DatabaseSync): NotificationConfig & { telegramBotToken: string } {
+  const saved = getSetting<Partial<StoredNotificationConfig>>(db, 'notification_config', {});
+  const botToken =
+    decryptSecret(saved.encryptedTelegramBotToken || '') || process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  return {
+    enabled: Boolean(saved.enabled),
+    webhookUrl: saved.webhookUrl || '',
+    telegramChatId: saved.telegramChatId || process.env.TELEGRAM_CHAT_ID?.trim() || '',
+    hasTelegramBotToken: Boolean(botToken),
+    telegramBotToken: botToken,
+    quietHoursStart: saved.quietHoursStart || '23:00',
+    quietHoursEnd: saved.quietHoursEnd || '07:30',
+    maxAlertsPerDay: typeof saved.maxAlertsPerDay === 'number' ? saved.maxAlertsPerDay : 5,
+  };
+}
+
+export function getPublicNotificationConfig(db: DatabaseSync): NotificationConfig {
+  const { telegramBotToken: _omit, ...pub } = getNotificationConfig(db);
+  return pub;
+}
+
+export function saveNotificationConfig(
+  db: DatabaseSync,
+  patch: Partial<{
+    enabled: boolean;
+    webhookUrl: string;
+    telegramChatId: string;
+    telegramBotToken: string;
+    quietHoursStart: string;
+    quietHoursEnd: string;
+    maxAlertsPerDay: number;
+  }>
+): NotificationConfig {
+  const saved = getSetting<Partial<StoredNotificationConfig>>(db, 'notification_config', {});
+  const next: StoredNotificationConfig = {
+    enabled: patch.enabled ?? Boolean(saved.enabled),
+    webhookUrl: patch.webhookUrl !== undefined ? patch.webhookUrl.trim() : saved.webhookUrl || '',
+    telegramChatId:
+      patch.telegramChatId !== undefined ? patch.telegramChatId.trim() : saved.telegramChatId || '',
+    encryptedTelegramBotToken:
+      typeof patch.telegramBotToken === 'string'
+        ? patch.telegramBotToken.trim()
+          ? encryptSecret(patch.telegramBotToken.trim())
+          : ''
+        : saved.encryptedTelegramBotToken || '',
+    quietHoursStart: patch.quietHoursStart ?? saved.quietHoursStart ?? '23:00',
+    quietHoursEnd: patch.quietHoursEnd ?? saved.quietHoursEnd ?? '07:30',
+    maxAlertsPerDay:
+      typeof patch.maxAlertsPerDay === 'number' ? patch.maxAlertsPerDay : saved.maxAlertsPerDay ?? 5,
+  };
+  setSetting(db, 'notification_config', next);
+  return getPublicNotificationConfig(db);
+}
+

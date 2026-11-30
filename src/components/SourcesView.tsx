@@ -1,0 +1,1083 @@
+import React, { useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Edit3,
+  KeyRound,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { ConnectorCredentialsStatus, IntelSource, SourceType } from '../core/types';
+import type { SyncReport } from '../server/pipeline';
+import { apiRequest } from '../utils/api';
+import { formatRelativeTime, formatSourceTypeLabel } from '../utils/format';
+
+interface SourcesViewProps {
+  sources: IntelSource[];
+  credentialsStatus: ConnectorCredentialsStatus | null;
+  onRefresh: () => Promise<void>;
+}
+
+const SOURCE_CATEGORIES = [
+  'IT/编程',
+  'AI/大模型',
+  '财经/投资',
+  '网络安全',
+  '产品/设计',
+  '科技产业',
+  '国际/政策',
+];
+
+const PRESET_SOURCES: Array<{
+  name: string;
+  type: SourceType;
+  category: string;
+  url: string;
+}> = [
+  { name: '阮一峰的网络日志', type: 'rss', category: 'IT/编程', url: 'https://www.ruanyifeng.com/blog/atom.xml' },
+  { name: '少数派 sspai', type: 'rss', category: '产品/设计', url: 'https://sspai.com/feed' },
+  { name: 'InfoQ 中文站', type: 'rss', category: 'IT/编程', url: 'https://www.infoq.cn/feed' },
+  { name: 'V2EX 最热主题', type: 'rss', category: 'IT/编程', url: 'https://www.v2ex.com/index.xml' },
+  { name: 'Simon Willison AI Blog', type: 'rss', category: 'AI/大模型', url: 'https://simonwillison.net/atom/everything/' },
+  { name: 'arXiv cs.AI 论文更新', type: 'rss', category: 'AI/大模型', url: 'https://rss.arxiv.org/rss/cs.AI' },
+];
+
+export const SourcesView: React.FC<SourcesViewProps> = ({
+  sources,
+  credentialsStatus,
+  onRefresh,
+}) => {
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [lastReportMsg, setLastReportMsg] = useState<string | null>(null);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [editingSource, setEditingSource] = useState<IntelSource | null>(null);
+  const [showCredsModal, setShowCredsModal] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
+
+  const opmlInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Add / Edit Source Form State
+  const [formType, setFormType] = useState<SourceType>('rss');
+  const [formName, setFormName] = useState('');
+  const [formCategory, setFormCategory] = useState('IT/编程');
+  const [formUrl, setFormUrl] = useState('');
+  const [formChannelId, setFormChannelId] = useState('');
+  const [formImapHost, setFormImapHost] = useState('imap.gmail.com');
+  const [formImapFolder, setFormImapFolder] = useState('INBOX');
+  const [formTelegramChannel, setFormTelegramChannel] = useState('');
+  const [formTelegramMode, setFormTelegramMode] = useState<'public_preview' | 'bot_api'>('public_preview');
+  const [formFeedlyStream, setFormFeedlyStream] = useState('user/global.all');
+  const [formSchedule, setFormSchedule] = useState('*/15 * * * *');
+  const [formQuality, setFormQuality] = useState(0.85);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Preview fetch state
+  const [previewing, setPreviewing] = useState(false);
+  const [previewResult, setPreviewResult] = useState<{
+    ok: boolean;
+    entriesCount: number;
+    sampleTitles: string[];
+    note?: string;
+    error?: string;
+  } | null>(null);
+
+  // Credentials Vault Form State
+  const [credEmailUser, setCredEmailUser] = useState(credentialsStatus?.emailUser || '');
+  const [credEmailPass, setCredEmailPass] = useState('');
+  const [credXBearer, setCredXBearer] = useState('');
+  const [credFeedlyToken, setCredFeedlyToken] = useState('');
+  const [credTgBotToken, setCredTgBotToken] = useState('');
+  const [credYtApiKey, setCredYtApiKey] = useState('');
+  const [savingCreds, setSavingCreds] = useState(false);
+
+  const openCreateModal = () => {
+    setEditingSource(null);
+    setFormType('rss');
+    setFormName('');
+    setFormCategory('IT/编程');
+    setFormUrl('');
+    setFormChannelId('');
+    setFormImapHost('imap.gmail.com');
+    setFormImapFolder('INBOX');
+    setFormTelegramChannel('');
+    setFormTelegramMode('public_preview');
+    setFormFeedlyStream('user/global.all');
+    setFormSchedule('*/15 * * * *');
+    setFormQuality(0.85);
+    setFormError(null);
+    setPreviewResult(null);
+    setShowAddModal(true);
+  };
+
+  const openEditModal = (s: IntelSource) => {
+    setEditingSource(s);
+    setFormType(s.type);
+    setFormName(s.name);
+    setFormCategory(s.category);
+    setFormUrl(String(s.config.url || ''));
+    setFormChannelId(String(s.config.channel_id || ''));
+    setFormImapHost(String(s.config.host || 'imap.gmail.com'));
+    const folders = Array.isArray(s.config.folders) ? (s.config.folders as string[]) : ['INBOX'];
+    setFormImapFolder(folders[0] || 'INBOX');
+    setFormTelegramChannel(String(s.config.channel || s.config.username || ''));
+    setFormTelegramMode(s.config.mode === 'bot_api' ? 'bot_api' : 'public_preview');
+    setFormFeedlyStream(String(s.config.streamId || 'user/global.all'));
+    setFormSchedule(s.schedule || '*/15 * * * *');
+    setFormQuality(s.qualityRating || 0.85);
+    setFormError(null);
+    setPreviewResult(null);
+    setShowAddModal(true);
+  };
+
+  const buildCurrentConfig = (): Record<string, unknown> => {
+    if (formType === 'rss' || formType === 'news_site') {
+      return { url: formUrl.trim() };
+    }
+    if (formType === 'youtube') {
+      return { channel_id: formChannelId.trim(), include_shorts: false };
+    }
+    if (formType === 'email') {
+      return { host: formImapHost.trim(), port: 993, folders: [formImapFolder.trim() || 'INBOX'] };
+    }
+    if (formType === 'telegram') {
+      return { channel: formTelegramChannel.trim(), mode: formTelegramMode };
+    }
+    if (formType === 'feedly') {
+      return { streamId: formFeedlyStream.trim() || 'user/global.all', unreadOnly: true };
+    }
+    if (formType === 'x') {
+      return { username: formTelegramChannel.trim().replace(/^@/, '') };
+    }
+    return {};
+  };
+
+  const handlePreviewFetch = async () => {
+    setPreviewing(true);
+    setPreviewResult(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        entriesCount: number;
+        sampleTitles: string[];
+        note?: string;
+        error?: string;
+      }>('/api/sources/preview', {
+        method: 'POST',
+        body: JSON.stringify({ type: formType, config: buildCurrentConfig() }),
+      });
+      setPreviewResult(res);
+    } catch (err) {
+      setPreviewResult({
+        ok: false,
+        entriesCount: 0,
+        sampleTitles: [],
+        error: err instanceof Error ? err.message : '测试抓取失败',
+      });
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const handleSyncOne = async (source: IntelSource) => {
+    setSyncingId(source.id);
+    setLastReportMsg(null);
+    try {
+      const res = await apiRequest<{ report: SyncReport }>(`/api/sources/${source.id}/sync`, {
+        method: 'POST',
+      });
+      const r = res.report;
+      if (r.status === 'failed') {
+        setLastReportMsg(`${r.sourceName} 同步失败（已隔离，不影响其他源）：${r.error}`);
+      } else if (r.note) {
+        setLastReportMsg(`${r.sourceName}：拉取 ${r.itemsFetched} 条，新增 ${r.itemsNew} 条（${r.note}）`);
+      } else {
+        setLastReportMsg(
+          `${r.sourceName} 同步完成：拉取 ${r.itemsFetched} 条，新增 ${r.itemsNew} 条，去重合并 ${r.itemsDeduped} 条（耗时 ${r.durationMs}ms）`
+        );
+      }
+      await onRefresh();
+    } catch (err) {
+      setLastReportMsg(err instanceof Error ? err.message : '同步请求失败');
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleSyncAll = async () => {
+    setSyncingAll(true);
+    setLastReportMsg(null);
+    try {
+      const res = await apiRequest<{ reports: SyncReport[] }>('/api/sources/sync-all', {
+        method: 'POST',
+      });
+      const totalNew = res.reports.reduce((a, b) => a + b.itemsNew, 0);
+      const totalDeduped = res.reports.reduce((a, b) => a + b.itemsDeduped, 0);
+      const failedCount = res.reports.filter((r) => r.status === 'failed').length;
+      setLastReportMsg(
+        `批量同步完成：共检查 ${res.reports.length} 个启用源，新增 ${totalNew} 条，去重合并 ${totalDeduped} 条${
+          failedCount > 0 ? `，${failedCount} 个源异常（已隔离）` : ''
+        }`
+      );
+      await onRefresh();
+    } catch (err) {
+      setLastReportMsg(err instanceof Error ? err.message : '批量同步失败');
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  const handleToggleEnabled = async (source: IntelSource) => {
+    await apiRequest(`/api/sources/${source.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: !source.enabled }),
+    });
+    await onRefresh();
+  };
+
+  const handleDelete = async (source: IntelSource) => {
+    await apiRequest(`/api/sources/${source.id}`, { method: 'DELETE' });
+    await onRefresh();
+  };
+
+  const handleSubmitSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    setSubmitting(true);
+    const config = buildCurrentConfig();
+
+    try {
+      if (editingSource) {
+        await apiRequest(`/api/sources/${editingSource.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: formName.trim(),
+            category: formCategory,
+            config,
+            schedule: formSchedule,
+            qualityRating: formQuality,
+          }),
+        });
+        setLastReportMsg(`已更新订阅源「${formName.trim()}」`);
+      } else {
+        await apiRequest('/api/sources', {
+          method: 'POST',
+          body: JSON.stringify({
+            type: formType,
+            name: formName.trim(),
+            category: formCategory,
+            config,
+            schedule: formSchedule,
+            qualityRating: formQuality,
+            enabled: true,
+          }),
+        });
+        setLastReportMsg(`已新增订阅源「${formName.trim()}」，可点击「立即同步」拉取内容`);
+      }
+      setShowAddModal(false);
+      await onRefresh();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : '保存信息源失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleQuickAddPreset = async (preset: (typeof PRESET_SOURCES)[number]) => {
+    try {
+      await apiRequest('/api/sources', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: preset.type,
+          name: preset.name,
+          category: preset.category,
+          config: { url: preset.url },
+          schedule: '*/15 * * * *',
+          enabled: true,
+        }),
+      });
+      setLastReportMsg(`已添加「${preset.name}」，请点击「立即同步」抓取最新内容`);
+      await onRefresh();
+    } catch (err) {
+      setLastReportMsg(err instanceof Error ? err.message : '添加失败');
+    }
+  };
+
+  const handleImportOpmlFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const res = await apiRequest<{ added: number; skipped: number; totalParsed: number }>(
+        '/api/sources/import-opml',
+        {
+          method: 'POST',
+          body: JSON.stringify({ opmlXml: text }),
+        }
+      );
+      setLastReportMsg(
+        `OPML 导入完成：解析 ${res.totalParsed} 个源，新增 ${res.added} 个，跳过重复 ${res.skipped} 个`
+      );
+      await onRefresh();
+    } catch (err) {
+      setLastReportMsg(err instanceof Error ? err.message : 'OPML 导入失败');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleSaveCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCreds(true);
+    try {
+      await apiRequest('/api/credentials', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...(credEmailUser.trim() ? { emailUser: credEmailUser.trim() } : {}),
+          ...(credEmailPass.trim() ? { emailPassword: credEmailPass.trim() } : {}),
+          ...(credXBearer.trim() ? { xBearerToken: credXBearer.trim() } : {}),
+          ...(credFeedlyToken.trim() ? { feedlyToken: credFeedlyToken.trim() } : {}),
+          ...(credTgBotToken.trim() ? { telegramBotToken: credTgBotToken.trim() } : {}),
+          ...(credYtApiKey.trim() ? { youtubeApiKey: credYtApiKey.trim() } : {}),
+        }),
+      });
+      setCredEmailPass('');
+      setCredXBearer('');
+      setCredFeedlyToken('');
+      setCredTgBotToken('');
+      setCredYtApiKey('');
+      setShowCredsModal(false);
+      setLastReportMsg('平台凭据已加密保存至本地服务端，现在可同步对应订阅源。');
+      await onRefresh();
+    } finally {
+      setSavingCreds(false);
+    }
+  };
+
+  const renderSourceTarget = (s: IntelSource): string => {
+    if (s.type === 'rss' || s.type === 'news_site') return String(s.config.url || '');
+    if (s.type === 'youtube') return `Channel: ${String(s.config.channel_id || '')}`;
+    if (s.type === 'email') return `${String(s.config.host || '')} (${(s.config.folders as string[] | undefined)?.[0] || 'INBOX'})`;
+    if (s.type === 'telegram') return s.config.mode === 'bot_api' ? 'Telegram Bot API' : `@${String(s.config.channel || '')}`;
+    if (s.type === 'x') return `@${String(s.config.username || '')}`;
+    if (s.type === 'feedly') return String(s.config.streamId || 'user/global.all');
+    return '';
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header Toolbar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+            情报抓取来源管理（{sources.length}）
+          </h2>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+            支持 RSS/Atom/JSON Feed、新闻网站（自动发现 RSS + HTML 抽取）、YouTube、Telegram、Email IMAP、Feedly、X 与 OPML 导入。
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowCredsModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 whitespace-nowrap"
+          >
+            <KeyRound className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+            平台凭据配置
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowPresets((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 whitespace-nowrap"
+          >
+            精选中文/技术源
+          </button>
+
+          <input
+            ref={opmlInputRef}
+            type="file"
+            accept=".opml,.xml"
+            onChange={handleImportOpmlFile}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => opmlInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 whitespace-nowrap"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" /> 导入 OPML
+          </button>
+
+          <a
+            href="/api/sources/export-opml"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> 导出 OPML
+          </a>
+
+          <button
+            type="button"
+            onClick={handleSyncAll}
+            disabled={syncingAll}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            {syncingAll ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            同步全部
+          </button>
+
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-800 transition-colors whitespace-nowrap"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" /> 新增信息源
+          </button>
+        </div>
+      </div>
+
+      {/* Quick Preset Sources Panel */}
+      {showPresets && (
+        <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+              一键订阅常用真实公开情报源（RSS / Atom）
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowPresets(false)}
+              className="text-xs text-neutral-400 hover:text-neutral-700"
+            >
+              收起
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {PRESET_SOURCES.map((p) => {
+              const exists = sources.some(
+                (s) => String(s.config?.url || '').toLowerCase() === p.url.toLowerCase()
+              );
+              return (
+                <div
+                  key={p.url}
+                  className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8] dark:bg-neutral-900/60 p-3 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                      {p.name}
+                    </div>
+                    <div className="text-[11px] text-neutral-500 truncate">{p.category}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={exists}
+                    onClick={() => handleQuickAddPreset(p)}
+                    className="rounded-md border border-teal-700/40 px-2.5 py-1 text-[11px] font-medium text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/50 disabled:opacity-40 shrink-0"
+                  >
+                    {exists ? '已添加' : '添加'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {lastReportMsg && (
+        <div
+          role="status"
+          className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] px-4 py-3 text-xs text-neutral-700 dark:text-neutral-200"
+        >
+          {lastReportMsg}
+        </div>
+      )}
+
+      {/* Sources Table / List */}
+      <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] divide-y divide-neutral-100 dark:divide-neutral-800 overflow-hidden">
+        {sources.map((s) => {
+          const isFailing = s.consecutiveFailures > 0 || Boolean(s.lastError);
+          const isSyncing = syncingId === s.id;
+          const targetDesc = renderSourceTarget(s);
+          return (
+            <div
+              key={s.id}
+              data-testid="source-row"
+              className="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-neutral-50/70 dark:hover:bg-neutral-900/40 transition-colors"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                    {s.name}
+                  </span>
+                  <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                    {formatSourceTypeLabel(s.type)} · {s.category}
+                  </span>
+                  <span className="text-xs font-mono text-neutral-500 dark:text-neutral-400 tabular-nums">
+                    {s.schedule}
+                  </span>
+                </div>
+
+                {targetDesc && (
+                  <p className="text-[11px] font-mono text-neutral-400 dark:text-neutral-500 truncate max-w-2xl">
+                    {targetDesc}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400">
+                  <span className="inline-flex items-center gap-1">
+                    {isFailing ? (
+                      <>
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
+                        <span className="text-amber-700 dark:text-amber-400 font-medium">
+                          源异常（连续失败 {s.consecutiveFailures} 次）
+                        </span>
+                      </>
+                    ) : s.enabled ? (
+                      <>
+                        <CheckCircle2 className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+                        <span className="text-teal-800 dark:text-teal-300">正常启用</span>
+                      </>
+                    ) : (
+                      <span>已暂停</span>
+                    )}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">上次同步：{formatRelativeTime(s.lastSyncAt)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    未读 {s.unreadCount ?? 0} / 总 {s.itemCount ?? 0} 条
+                  </span>
+                </div>
+
+                {s.lastError && (
+                  <p className="text-xs text-red-700 dark:text-red-400 truncate max-w-2xl">
+                    最近错误：{s.lastError}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => handleSyncOne(s)}
+                  disabled={isSyncing}
+                  aria-label={`立即同步「${s.name}」`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isSyncing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  立即同步
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openEditModal(s)}
+                  aria-label={`编辑「${s.name}」`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 dark:border-neutral-700 px-2.5 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap"
+                >
+                  <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                  编辑
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleToggleEnabled(s)}
+                  aria-label={s.enabled ? `暂停「${s.name}」` : `启用「${s.name}」`}
+                  className="rounded-lg border border-neutral-200 dark:border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 whitespace-nowrap"
+                >
+                  {s.enabled ? '暂停' : '启用'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleDelete(s)}
+                  aria-label={`删除「${s.name}」`}
+                  className="rounded-lg p-1.5 text-neutral-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Add / Edit Source Modal */}
+      {showAddModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingSource ? `编辑信息源：${editingSource.name}` : '新增订阅信息源'}
+        >
+          <div className="w-full max-w-lg rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+                {editingSource ? `编辑信息源：${editingSource.name}` : '新增订阅信息源'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                aria-label="关闭信息源弹窗"
+                className="rounded-lg p-1 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitSource} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="src-type" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    连接器类型
+                  </label>
+                  <select
+                    id="src-type"
+                    disabled={Boolean(editingSource)}
+                    value={formType}
+                    onChange={(e) => setFormType(e.target.value as SourceType)}
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100 disabled:opacity-60"
+                  >
+                    <option value="rss">RSS / Atom / JSON Feed</option>
+                    <option value="news_site">新闻网站 / 博客（自动发现 RSS）</option>
+                    <option value="youtube">YouTube 频道</option>
+                    <option value="telegram">Telegram 频道</option>
+                    <option value="email">Email (IMAP)</option>
+                    <option value="feedly">Feedly Stream</option>
+                    <option value="x">X / Twitter</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="src-category" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    默认源分类
+                  </label>
+                  <select
+                    id="src-category"
+                    value={formCategory}
+                    onChange={(e) => setFormCategory(e.target.value)}
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                  >
+                    {SOURCE_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="src-name" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                  信息源名称
+                </label>
+                <input
+                  id="src-name"
+                  type="text"
+                  required
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  placeholder="例如：阮一峰博客 / 少数派 / MIT Tech Review"
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              {(formType === 'rss' || formType === 'news_site') && (
+                <div>
+                  <label htmlFor="src-url" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    {formType === 'news_site'
+                      ? '网站或 RSS 地址（输入首页将自动探测站内 RSS 或抽取文章链接）'
+                      : 'Feed URL（仅支持公开 http/https 地址，自动拦截内网 SSRF）'}
+                  </label>
+                  <input
+                    id="src-url"
+                    type="url"
+                    required
+                    value={formUrl}
+                    onChange={(e) => setFormUrl(e.target.value)}
+                    placeholder="https://hnrss.org/frontpage"
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+              )}
+
+              {formType === 'youtube' && (
+                <div>
+                  <label htmlFor="src-yt-id" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    YouTube Channel ID、@handle 或频道链接
+                  </label>
+                  <input
+                    id="src-yt-id"
+                    type="text"
+                    required
+                    value={formChannelId}
+                    onChange={(e) => setFormChannelId(e.target.value)}
+                    placeholder="UCSHZKyawb77ixDdsGog4iWA 或 @lexfridman"
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+              )}
+
+              {formType === 'telegram' && (
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor="src-tg-mode" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                      接入方式
+                    </label>
+                    <select
+                      id="src-tg-mode"
+                      value={formTelegramMode}
+                      onChange={(e) =>
+                        setFormTelegramMode(e.target.value as 'public_preview' | 'bot_api')
+                      }
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      <option value="public_preview">公开频道预览 (t.me/s/频道名)</option>
+                      <option value="bot_api">Telegram Bot API（需在平台凭据中配置 Bot Token）</option>
+                    </select>
+                  </div>
+                  {formTelegramMode === 'public_preview' && (
+                    <div>
+                      <label htmlFor="src-handle" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                        公开频道名（不含 @）
+                      </label>
+                      <input
+                        id="src-handle"
+                        type="text"
+                        required
+                        value={formTelegramChannel}
+                        onChange={(e) => setFormTelegramChannel(e.target.value)}
+                        placeholder="tldr_sec_updates"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {formType === 'x' && (
+                <div>
+                  <label htmlFor="src-x-handle" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    X 用户名（需在「平台凭据配置」中填写 X Bearer Token）
+                  </label>
+                  <input
+                    id="src-x-handle"
+                    type="text"
+                    required
+                    value={formTelegramChannel}
+                    onChange={(e) => setFormTelegramChannel(e.target.value)}
+                    placeholder="karpathy"
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+              )}
+
+              {formType === 'feedly' && (
+                <div>
+                  <label htmlFor="src-feedly-stream" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    Feedly Stream ID（需在「平台凭据配置」中填写 Access Token）
+                  </label>
+                  <input
+                    id="src-feedly-stream"
+                    type="text"
+                    required
+                    value={formFeedlyStream}
+                    onChange={(e) => setFormFeedlyStream(e.target.value)}
+                    placeholder="user/global.all"
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+              )}
+
+              {formType === 'email' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="src-imap-host" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                      IMAP 服务器（如 imap.qq.com / imap.gmail.com）
+                    </label>
+                    <input
+                      id="src-imap-host"
+                      type="text"
+                      required
+                      value={formImapHost}
+                      onChange={(e) => setFormImapHost(e.target.value)}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="src-imap-folder" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                      文件夹 / 标签
+                    </label>
+                    <input
+                      id="src-imap-folder"
+                      type="text"
+                      value={formImapFolder}
+                      onChange={(e) => setFormImapFolder(e.target.value)}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="src-schedule" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    同步频率（Cron）
+                  </label>
+                  <select
+                    id="src-schedule"
+                    value={formSchedule}
+                    onChange={(e) => setFormSchedule(e.target.value)}
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                  >
+                    <option value="*/5 * * * *">每 5 分钟</option>
+                    <option value="*/15 * * * *">每 15 分钟（推荐）</option>
+                    <option value="*/30 * * * *">每 30 分钟</option>
+                    <option value="0 * * * *">每小时</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="src-quality" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    信源质量权重 ({formQuality.toFixed(2)})
+                  </label>
+                  <input
+                    id="src-quality"
+                    type="range"
+                    min={0.3}
+                    max={1}
+                    step={0.05}
+                    value={formQuality}
+                    onChange={(e) => setFormQuality(Number(e.target.value))}
+                    className="w-full accent-teal-700 mt-2"
+                  />
+                </div>
+              </div>
+
+              {/* Test Fetch Preview */}
+              <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8] dark:bg-neutral-900/60 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-neutral-600 dark:text-neutral-400">
+                    保存前可先测试抓取（验证连通性与解析条数）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handlePreviewFetch}
+                    disabled={previewing}
+                    className="inline-flex items-center gap-1 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-2.5 py-1 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 disabled:opacity-50"
+                  >
+                    {previewing && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                    测试抓取
+                  </button>
+                </div>
+                {previewResult && (
+                  <div
+                    className={`text-xs ${
+                      previewResult.ok
+                        ? 'text-teal-800 dark:text-teal-300'
+                        : 'text-red-700 dark:text-red-400'
+                    }`}
+                  >
+                    {previewResult.ok ? (
+                      <div className="space-y-1">
+                        <div>
+                          抓取成功：解析到 {previewResult.entriesCount} 条内容
+                          {previewResult.note ? `（${previewResult.note}）` : ''}
+                        </div>
+                        {previewResult.sampleTitles.length > 0 && (
+                          <ul className="list-disc pl-4 text-[11px] text-neutral-600 dark:text-neutral-400 space-y-0.5">
+                            {previewResult.sampleTitles.map((t, i) => (
+                              <li key={i} className="truncate">
+                                {t}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : (
+                      <div>测试失败：{previewResult.error}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {formError && (
+                <p
+                  role="alert"
+                  className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2"
+                >
+                  {formError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddModal(false)}
+                  className="rounded-lg border border-neutral-200 dark:border-neutral-700 px-4 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
+                >
+                  {submitting ? '校验并保存...' : editingSource ? '保存修改' : '保存并启用'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Platform Credentials Modal */}
+      {showCredsModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="平台凭据配置"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+                  平台凭据配置（加密存储于本地服务端）
+                </h3>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                  配置 Email IMAP、X、Feedly、Telegram Bot 或 YouTube Data API 密钥；留空则保留现有凭据。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCredsModal(false)}
+                aria-label="关闭凭据弹窗"
+                className="rounded-lg p-1 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCredentials} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="cred-email-user" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    Email IMAP 账号
+                  </label>
+                  <input
+                    id="cred-email-user"
+                    type="text"
+                    value={credEmailUser}
+                    onChange={(e) => setCredEmailUser(e.target.value)}
+                    placeholder="you@gmail.com"
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cred-email-pass" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                    IMAP 授权码 / App Password {credentialsStatus?.hasEmailPassword ? '（已配置）' : ''}
+                  </label>
+                  <input
+                    id="cred-email-pass"
+                    type="password"
+                    value={credEmailPass}
+                    onChange={(e) => setCredEmailPass(e.target.value)}
+                    placeholder={credentialsStatus?.hasEmailPassword ? '已保存，留空不修改' : '输入邮箱授权码'}
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="cred-x-token" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                  X / Twitter API v2 Bearer Token {credentialsStatus?.hasXBearerToken ? '（已配置）' : ''}
+                </label>
+                <input
+                  id="cred-x-token"
+                  type="password"
+                  value={credXBearer}
+                  onChange={(e) => setCredXBearer(e.target.value)}
+                  placeholder={credentialsStatus?.hasXBearerToken ? '已保存，留空不修改' : 'AAAA...'}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cred-feedly-token" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                  Feedly Developer Access Token {credentialsStatus?.hasFeedlyToken ? '（已配置）' : ''}
+                </label>
+                <input
+                  id="cred-feedly-token"
+                  type="password"
+                  value={credFeedlyToken}
+                  onChange={(e) => setCredFeedlyToken(e.target.value)}
+                  placeholder={credentialsStatus?.hasFeedlyToken ? '已保存，留空不修改' : 'Feedly Access Token'}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cred-tg-bot" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                  Telegram Bot Token {credentialsStatus?.hasTelegramBotToken ? '（已配置）' : ''}
+                </label>
+                <input
+                  id="cred-tg-bot"
+                  type="password"
+                  value={credTgBotToken}
+                  onChange={(e) => setCredTgBotToken(e.target.value)}
+                  placeholder={credentialsStatus?.hasTelegramBotToken ? '已保存，留空不修改' : '123456:ABC...'}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cred-yt-key" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                  YouTube Data API v3 Key（可选，频道 RSS 无需密钥）{credentialsStatus?.hasYoutubeApiKey ? '（已配置）' : ''}
+                </label>
+                <input
+                  id="cred-yt-key"
+                  type="password"
+                  value={credYtApiKey}
+                  onChange={(e) => setCredYtApiKey(e.target.value)}
+                  placeholder={credentialsStatus?.hasYoutubeApiKey ? '已保存，留空不修改' : 'AIza...'}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCredsModal(false)}
+                  className="rounded-lg border border-neutral-200 dark:border-neutral-700 px-4 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCreds}
+                  className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
+                >
+                  {savingCreds ? '加密保存中...' : '加密保存凭据'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

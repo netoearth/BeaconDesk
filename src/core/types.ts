@@ -1,0 +1,228 @@
+export type SourceType =
+  | 'rss'
+  | 'news_site'
+  | 'youtube'
+  | 'email'
+  | 'feedly'
+  | 'x'
+  | 'telegram';
+
+export type ContentType = 'article' | 'video' | 'tweet' | 'message' | 'email';
+
+export type CategoryName =
+  | 'IT/编程'
+  | 'AI/大模型'
+  | '财经/投资'
+  | '网络安全'
+  | '产品/设计'
+  | '科技产业'
+  | '国际/政策'
+  | '其他';
+
+export type LlmProviderId =
+  | 'gemini'
+  | 'deepseek'
+  | 'qwen'
+  | 'kimi'
+  | 'zhipu'
+  | 'siliconflow'
+  | 'openai'
+  | 'ollama'
+  | 'custom';
+
+export type EmbeddingMode = 'local' | 'gemini' | 'openai_compatible';
+
+export interface LlmConfigPublic {
+  provider: LlmProviderId;
+  baseUrl: string;
+  model: string;
+  fastModel: string;
+  temperature: number;
+  embeddingMode: EmbeddingMode;
+  embeddingModel: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  envFallbackAvailable: boolean;
+}
+
+export interface NotificationConfig {
+  enabled: boolean;
+  webhookUrl: string;
+  telegramChatId: string;
+  hasTelegramBotToken: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  maxAlertsPerDay: number;
+}
+
+export interface ConnectorCredentialsStatus {
+  hasYoutubeApiKey: boolean;
+  hasXBearerToken: boolean;
+  hasFeedlyToken: boolean;
+  hasTelegramBotToken: boolean;
+  emailUser: string;
+  hasEmailPassword: boolean;
+}
+
+export interface CategoryScore {
+  name: string;
+  confidence: number;
+}
+
+export interface DuplicateSourceRef {
+  sourceId: string;
+  sourceName: string;
+  sourceType: SourceType;
+  url: string;
+  title: string;
+  fetchedAt: string;
+}
+
+export interface IntelItem {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  sourceType: SourceType;
+  externalId: string;
+  url: string;
+  canonicalUrl: string;
+  title: string;
+  author: string;
+  publishedAt: string;
+  fetchedAt: string;
+  language: string;
+  contentType: ContentType;
+  rawContent: string;
+  cleanContent: string;
+  summary: string;
+  keyPoints: string[];
+  categories: CategoryScore[];
+  primaryCategory: string;
+  topics: string[];
+  entities: string[];
+  whyRecommended: string;
+  readingTimeMin: number;
+  contentHash: string;
+  simhash: string;
+  clusterId: string;
+  qualityScore: number;
+  computedScore: number;
+  status: 'new' | 'processing' | 'ready' | 'failed';
+  duplicateSources: DuplicateSourceRef[];
+  // User state
+  read: boolean;
+  saved: boolean;
+  hidden: boolean;
+  rating: number | null; // 1 = useful, -1 = not useful, -2 = not interested
+  note: string;
+  readAt: string | null;
+}
+
+export interface IntelSource {
+  id: string;
+  type: SourceType;
+  name: string;
+  category: string;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  schedule: string;
+  priority: number; // 1 (lowest) - 5 (highest)
+  qualityRating: number; // 0 - 1
+  cursor: string | null;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  createdAt: string;
+  itemCount?: number;
+  unreadCount?: number;
+}
+
+export interface RankingWeights {
+  recency: number;
+  topicMatch: number;
+  sourceQuality: number;
+  novelty: number;
+  engagementPred: number;
+  userAffinity: number;
+  duplication: number;
+  clickbait: number;
+}
+
+export interface InterestProfile {
+  topicWeights: Record<string, number>;
+  sourceWeights: Record<string, number>;
+  negativeTopics: string[];
+  trackedTopics: string[];
+}
+
+export interface AppSettings {
+  digestTime: string; // e.g. "08:00"
+  monthlyBudgetUsd: number;
+  maxPerSourcePerDay: number;
+  maxPerCluster: number;
+  unreadSemantics: 'local' | 'source';
+  llmModelSummary: string;
+  llmModelClassify: string;
+  onboardingCompleted: boolean;
+  passwordEnabled: boolean;
+  autoSyncEnabled: boolean;
+}
+
+export interface DigestItemRef {
+  itemId: string;
+  title: string;
+  url: string;
+  sourceName: string;
+  sourceType: SourceType;
+  primaryCategory: string;
+  summary: string;
+  keyPoints: string[];
+  whyRecommended: string;
+  score: number;
+  readingTimeMin: number;
+}
+
+export interface DailyDigest {
+  id: string;
+  periodStart: string;
+  periodEnd: string;
+  generatedAt: string;
+  headline: string;
+  overview: string;
+  mustRead: DigestItemRef[];
+  quickBrowse: Record<string, DigestItemRef[]>;
+  readLater: DigestItemRef[];
+  categorySpotlight: Record<string, DigestItemRef>;
+  totalProcessed: number;
+  totalDeduped: number;
+}
+
+export interface JobRecord {
+  id: string;
+  type: 'sync' | 'enrich' | 'digest' | 'cleanup';
+  sourceId: string | null;
+  sourceName: string | null;
+  status: 'pending' | 'running' | 'success' | 'failed' | 'dead';
+  attempts: number;
+  itemsFetched: number;
+  itemsNew: number;
+  itemsDeduped: number;
+  durationMs: number;
+  error: string | null;
+  createdAt: string;
+}
+
+export interface UsageStats {
+  totalItems: number;
+  unreadCount: number;
+  savedCount: number;
+  mustReadCount: number;
+  dedupedClusters: number;
+  activeSources: number;
+  failingSources: number;
+  llmCallsToday: number;
+  llmTokensMonth: number;
+  llmCostMonthUsd: number;
+  monthlyBudgetUsd: number;
+  categoryCounts: Record<string, number>;
+}

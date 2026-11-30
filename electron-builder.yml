@@ -1,0 +1,61 @@
+appId: com.beacondesk.desktop
+productName: BeaconDesk
+copyright: Copyright © 2026 BeaconDesk
+
+directories:
+  output: release
+  buildResources: public
+
+asar: true
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - '!dist-electron/*.map'
+
+win:
+  icon: public/pwa-512x512.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: BeaconDesk-${version}-win-${arch}-${target}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: BeaconDesk
+
+mac:
+  icon: public/pwa-512x512.png
+  category: public.app-category.productivity
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: BeaconDesk-${version}-mac-${arch}.${ext}
+
+linux:
+  icon: public/pwa-512x512.png
+  category: Network
+  synopsis: BeaconDesk · 个人情报搜集与 AI 资讯工作台
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  artifactName: BeaconDesk-${version}-linux-${arch}.${ext}

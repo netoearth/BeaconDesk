@@ -1,0 +1,402 @@
+import crypto from 'node:crypto';
+import { findDuplicateMatch, mergeDuplicateSourceRef } from '../core/dedup';
+import { rerankWithDiversity, scoreIntelItem } from '../core/ranking';
+import type { DailyDigest, DigestItemRef, IntelItem, IntelSource, JobRecord } from '../core/types';
+import { detectLanguage, estimateReadingTimeMinutes } from '../core/urlAndSanitize';
+import { enrichItemContent, generateEmbedding, synthesizeDigestSummary } from './ai';
+import { fetchFromConnector } from './connectors';
+import {
+  getAppSettings,
+  getDb,
+  getInterestProfile,
+  getRankingWeights,
+  getSourceById,
+  insertDigest,
+  insertItem,
+  insertJob,
+  listAllItems,
+  listSources,
+  saveEmbedding,
+} from './db';
+
+export interface SyncReport {
+  sourceId: string;
+  sourceName: string;
+  status: 'success' | 'failed';
+  itemsFetched: number;
+  itemsNew: number;
+  itemsDeduped: number;
+  durationMs: number;
+  error: string | null;
+  note?: string;
+}
+
+export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
+  const db = getDb();
+  const source = getSourceById(db, sourceId);
+  if (!source) {
+    throw new Error('找不到指定的信息源');
+  }
+
+  const startedAt = Date.now();
+  const jobId = `job-${crypto.randomUUID().slice(0, 8)}`;
+
+  try {
+    const result = await fetchFromConnector(source);
+    const existingItems = listAllItems(db);
+    const profile = getInterestProfile(db);
+    const weights = getRankingWeights(db);
+    const readTopicSet = new Set(
+      existingItems.filter((i) => i.read).flatMap((i) => i.topics.map((t) => t.toLowerCase()))
+    );
+
+    let itemsNew = 0;
+    let itemsDeduped = 0;
+
+    for (const entry of result.entries) {
+      const fetchedAt = new Date().toISOString();
+      const dup = findDuplicateMatch(
+        {
+          sourceId: source.id,
+          sourceName: source.name,
+          sourceType: source.type,
+          externalId: entry.externalId,
+          url: entry.url,
+          title: entry.title,
+          cleanContent: entry.cleanContent,
+          fetchedAt,
+        },
+        existingItems
+      );
+
+      if (dup.matched) {
+        itemsDeduped++;
+        if (dup.reason !== 'external_id') {
+          const primary = existingItems.find((i) => i.id === dup.primaryItemId);
+          if (primary) {
+            const merged = mergeDuplicateSourceRef(primary.duplicateSources, {
+              sourceId: source.id,
+              sourceName: source.name,
+              sourceType: source.type,
+              externalId: entry.externalId,
+              url: entry.url,
+              title: entry.title,
+              cleanContent: entry.cleanContent,
+              fetchedAt,
+            });
+            primary.duplicateSources = merged;
+            db.prepare('UPDATE items SET duplicate_sources = ? WHERE id = ?').run(
+              JSON.stringify(merged),
+              primary.id
+            );
+          }
+        }
+        continue;
+      }
+
+      const enriched = await enrichItemContent(
+        {
+          title: entry.title,
+          cleanContent: entry.cleanContent,
+          sourceName: source.name,
+          sourceCategory: source.category,
+        },
+        profile
+      );
+
+      const id = `item-${crypto.randomUUID().slice(0, 8)}`;
+      const clusterId = `cluster-${crypto.randomUUID().slice(0, 8)}`;
+      const newItem: IntelItem = {
+        id,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceType: source.type,
+        externalId: entry.externalId,
+        url: entry.url,
+        canonicalUrl: dup.canonicalUrl,
+        title: entry.title,
+        author: entry.author || source.name,
+        publishedAt: entry.publishedAt,
+        fetchedAt,
+        language: detectLanguage(`${entry.title} ${entry.cleanContent}`),
+        contentType: entry.contentType,
+        rawContent: entry.rawContent,
+        cleanContent: entry.cleanContent,
+        summary: enriched.summary,
+        keyPoints: enriched.keyPoints,
+        categories: enriched.categories,
+        primaryCategory: enriched.primaryCategory,
+        topics: enriched.topics,
+        entities: enriched.entities,
+        whyRecommended: enriched.whyRecommended,
+        readingTimeMin: enriched.readingTimeMin || estimateReadingTimeMinutes(entry.cleanContent),
+        contentHash: dup.contentHash,
+        simhash: dup.simhash,
+        clusterId,
+        qualityScore: source.qualityRating,
+        computedScore: 0.75,
+        status: 'ready',
+        duplicateSources: [],
+        read: false,
+        saved: false,
+        hidden: false,
+        rating: null,
+        note: '',
+        readAt: null,
+      };
+
+      newItem.computedScore = scoreIntelItem(newItem, profile, weights, { readTopicSet });
+      insertItem(db, newItem);
+      existingItems.unshift(newItem);
+
+      const emb = await generateEmbedding(`${newItem.title} ${newItem.summary} ${newItem.topics.join(' ')}`);
+      saveEmbedding(db, newItem.id, emb.vector, emb.model);
+      itemsNew++;
+    }
+
+    const durationMs = Date.now() - startedAt;
+    const nowIso = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE sources SET last_sync_at = ?, last_error = NULL, consecutive_failures = 0, cursor = ? WHERE id = ?`
+    ).run(nowIso, result.nextCursor, source.id);
+
+    const job: JobRecord = {
+      id: jobId,
+      type: 'sync',
+      sourceId: source.id,
+      sourceName: source.name,
+      status: 'success',
+      attempts: 1,
+      itemsFetched: result.entries.length,
+      itemsNew,
+      itemsDeduped,
+      durationMs,
+      error: null,
+      createdAt: nowIso,
+    };
+    insertJob(db, job);
+
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      status: 'success',
+      itemsFetched: result.entries.length,
+      itemsNew,
+      itemsDeduped,
+      durationMs,
+      error: null,
+      note: result.note,
+    };
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    const nowIso = new Date().toISOString();
+    const nextFailures = source.consecutiveFailures + 1;
+    const autoPaused = nextFailures >= 10;
+
+    db.prepare(
+      `UPDATE sources SET last_sync_at = ?, last_error = ?, consecutive_failures = ?, enabled = ? WHERE id = ?`
+    ).run(nowIso, errorMsg, nextFailures, autoPaused ? 0 : source.enabled ? 1 : 0, source.id);
+
+    const job: JobRecord = {
+      id: jobId,
+      type: 'sync',
+      sourceId: source.id,
+      sourceName: source.name,
+      status: nextFailures >= 3 ? 'dead' : 'failed',
+      attempts: nextFailures,
+      itemsFetched: 0,
+      itemsNew: 0,
+      itemsDeduped: 0,
+      durationMs,
+      error: errorMsg,
+      createdAt: nowIso,
+    };
+    insertJob(db, job);
+
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      status: 'failed',
+      itemsFetched: 0,
+      itemsNew: 0,
+      itemsDeduped: 0,
+      durationMs,
+      error: errorMsg,
+    };
+  }
+}
+
+export async function syncAllEnabledSources(): Promise<SyncReport[]> {
+  const db = getDb();
+  const sources = listSources(db).filter((s) => s.enabled);
+  // Failure-isolated sequential/bounded execution so one failing source never blocks others
+  const reports: SyncReport[] = [];
+  for (const s of sources) {
+    const rep = await syncSingleSource(s.id);
+    reports.push(rep);
+  }
+  return reports;
+}
+
+export function recomputeAllItemScores(): void {
+  const db = getDb();
+  const items = listAllItems(db);
+  const profile = getInterestProfile(db);
+  const weights = getRankingWeights(db);
+  const readTopicSet = new Set(
+    items.filter((i) => i.read).flatMap((i) => i.topics.map((t) => t.toLowerCase()))
+  );
+
+  const stmt = db.prepare('UPDATE items SET computed_score = ? WHERE id = ?');
+  for (const item of items) {
+    const nextScore = scoreIntelItem(item, profile, weights, { readTopicSet });
+    stmt.run(nextScore, item.id);
+  }
+}
+
+export async function generateDailyDigest(): Promise<DailyDigest> {
+  const db = getDb();
+  const startedAt = Date.now();
+  const settings = getAppSettings(db);
+  const items = listAllItems(db).filter((i) => !i.hidden);
+  const reranked = rerankWithDiversity(items, settings.maxPerSourcePerDay, settings.maxPerCluster);
+
+  const toRef = (it: IntelItem): DigestItemRef => ({
+    itemId: it.id,
+    title: it.title,
+    url: it.url,
+    sourceName: it.sourceName,
+    sourceType: it.sourceType,
+    primaryCategory: it.primaryCategory,
+    summary: it.summary,
+    keyPoints: it.keyPoints,
+    whyRecommended: it.whyRecommended,
+    score: it.computedScore,
+    readingTimeMin: it.readingTimeMin,
+  });
+
+  const unreadOrRecent = reranked.filter((i) => !i.read);
+  const pool = unreadOrRecent.length >= 5 ? unreadOrRecent : reranked;
+  const mustReadItems = pool.slice(0, 5);
+  const mustRead = mustReadItems.map(toRef);
+
+  const quickBrowse: Record<string, DigestItemRef[]> = {};
+  const categorySpotlight: Record<string, DigestItemRef> = {};
+
+  for (const it of reranked) {
+    if (!quickBrowse[it.primaryCategory]) quickBrowse[it.primaryCategory] = [];
+    if (quickBrowse[it.primaryCategory].length < 4) {
+      quickBrowse[it.primaryCategory].push(toRef(it));
+    }
+    if (!categorySpotlight[it.primaryCategory]) {
+      categorySpotlight[it.primaryCategory] = toRef(it);
+    }
+  }
+
+  const synth = await synthesizeDigestSummary(mustReadItems);
+  const now = new Date();
+  const periodStart = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+  const totalDeduped = items.reduce((acc, it) => acc + it.duplicateSources.length, 0);
+
+  const digest: DailyDigest = {
+    id: `digest-${now.toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 4)}`,
+    periodStart,
+    periodEnd: now.toISOString(),
+    generatedAt: now.toISOString(),
+    headline: synth.headline,
+    overview: synth.overview,
+    mustRead,
+    quickBrowse,
+    readLater: items.filter((i) => i.saved).slice(0, 10).map(toRef),
+    categorySpotlight,
+    totalProcessed: items.length,
+    totalDeduped,
+  };
+
+  insertDigest(db, digest);
+  insertJob(db, {
+    id: `job-${crypto.randomUUID().slice(0, 8)}`,
+    type: 'digest',
+    sourceId: null,
+    sourceName: '每日简报生成器',
+    status: 'success',
+    attempts: 1,
+    itemsFetched: items.length,
+    itemsNew: mustRead.length,
+    itemsDeduped: totalDeduped,
+    durationMs: Date.now() - startedAt,
+    error: null,
+    createdAt: now.toISOString(),
+  });
+
+  return digest;
+}
+
+export async function batchEnrichItems(limit = 10): Promise<{
+  processed: number;
+  succeeded: number;
+  failed: number;
+  lastError: string | null;
+}> {
+  const db = getDb();
+  const profile = getInterestProfile(db);
+  const items = listAllItems(db)
+    .filter((i) => !i.hidden && !i.read)
+    .slice(0, Math.min(20, Math.max(1, limit)));
+
+  let processed = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let lastError: string | null = null;
+
+  for (const item of items) {
+    processed++;
+    try {
+      const enriched = await enrichItemContent(
+        {
+          title: item.title,
+          cleanContent: item.cleanContent || item.rawContent || item.title,
+          sourceName: item.sourceName,
+          sourceCategory: item.primaryCategory,
+        },
+        profile,
+        { strict: true }
+      );
+      db.prepare(
+        `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
+         topics = ?, entities = ?, why_recommended = ?, reading_time_min = ? WHERE id = ?`
+      ).run(
+        enriched.summary,
+        JSON.stringify(enriched.keyPoints),
+        JSON.stringify(enriched.categories),
+        enriched.primaryCategory,
+        JSON.stringify(enriched.topics),
+        JSON.stringify(enriched.entities),
+        enriched.whyRecommended,
+        enriched.readingTimeMin,
+        item.id
+      );
+
+      const emb = await generateEmbedding(
+        `${item.title} ${enriched.summary} ${enriched.topics.join(' ')}`
+      );
+      saveEmbedding(db, item.id, emb.vector, emb.model);
+      succeeded++;
+    } catch (err) {
+      failed++;
+      lastError = err instanceof Error ? err.message : String(err);
+      // Stop early on configuration/auth errors rather than repeating
+      if (lastError.includes('API Key') || lastError.includes('HTTP 401')) {
+        break;
+      }
+    }
+  }
+
+  if (succeeded > 0) {
+    recomputeAllItemScores();
+  }
+  return { processed, succeeded, failed, lastError };
+}
+

@@ -1,0 +1,6 @@
+{
+  "name": "Beacon Intel · 个人情报局",
+  "description": "单用户优先的个人情报搜集与 AI 资讯分析系统：多源聚合、三层去重、AI 摘要评分、每日简报与知识库问答。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

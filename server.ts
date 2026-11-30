@@ -1,0 +1,964 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { parseOpmlFeeds, validateLlmBaseUrl } from './src/core/llmConfig';
+import { applyFeedbackToProfile, rerankWithDiversity, type FeedbackSignal } from './src/core/ranking';
+import { searchIntelItems } from './src/core/search';
+import type {
+  AppSettings,
+  EmbeddingMode,
+  IntelSource,
+  InterestProfile,
+  LlmProviderId,
+  RankingWeights,
+  UsageStats,
+} from './src/core/types';
+import { validateExternalFetchUrl } from './src/core/urlAndSanitize';
+import {
+  answerKnowledgeQuery,
+  enrichItemContent,
+  generateEmbedding,
+  testLlmConnection,
+} from './src/server/ai';
+import { previewConnectorFetch, validateSourceConfig } from './src/server/connectors';
+import {
+  getAppSettings,
+  getConnectorCredentialsStatus,
+  getDb,
+  getInterestProfile,
+  getItemById,
+  getLlmUsageSummary,
+  getPublicLlmConfig,
+  getPublicNotificationConfig,
+  getRankingWeights,
+  getSetting,
+  insertSource,
+  listAllItems,
+  listDigests,
+  listJobs,
+  listSources,
+  loadEmbeddingsMap,
+  resetToSeedData,
+  saveConnectorSecrets,
+  saveEmbedding,
+  saveLlmConfig,
+  saveNotificationConfig,
+  setSetting,
+  updateItemState,
+} from './src/server/db';
+import {
+  batchEnrichItems,
+  generateDailyDigest,
+  recomputeAllItemScores,
+  syncAllEnabledSources,
+  syncSingleSource,
+} from './src/server/pipeline';
+import {
+  dispatchDigestNotification,
+  getSchedulerStatus,
+  startBackgroundScheduler,
+  stopBackgroundScheduler,
+} from './src/server/scheduler';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const activeSessions = new Set<string>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function hashPassword(password: string, salt?: string): string {
+  const s = salt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, s, 64).toString('hex');
+  return `${s}:${hash}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const [salt, originalHex] = stored.split(':');
+  if (!salt || !originalHex) return false;
+  const candidate = crypto.scryptSync(password, salt, 64);
+  const original = Buffer.from(originalHex, 'hex');
+  if (candidate.length !== original.length) return false;
+  return crypto.timingSafeEqual(candidate, original);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie || '';
+  const map: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      map[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return map;
+}
+
+function createSessionToken(): string {
+  const id = crypto.randomBytes(24).toString('hex');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(id).digest('hex');
+  const token = `${id}.${sig}`;
+  activeSessions.add(token);
+  return token;
+}
+
+function isPasswordProtectionActive(): { enabled: boolean; envConfigured: boolean } {
+  const envPass = process.env.APP_PASSWORD?.trim();
+  if (envPass) return { enabled: true, envConfigured: true };
+  const db = getDb();
+  const storedHash = getSetting<string | null>(db, 'admin_password_hash', null);
+  return { enabled: Boolean(storedHash), envConfigured: false };
+}
+
+function isAuthenticated(req: Request): boolean {
+  const { enabled } = isPasswordProtectionActive();
+  if (!enabled) return true;
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (activeSessions.has(token)) return true;
+  }
+  const cookies = parseCookies(req);
+  if (cookies.beacon_session && activeSessions.has(cookies.beacon_session)) {
+    return true;
+  }
+  return false;
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  if (!isAuthenticated(req)) {
+    res.status(401).json({ error: '需要登录验证后访问' });
+    return;
+  }
+  next();
+}
+
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec || now > rec.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (rec.count >= 12) return false;
+  rec.count++;
+  return true;
+}
+
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  staticDir?: string;
+  isDesktop?: boolean;
+}
+
+export async function startServer(options: StartServerOptions = {}): Promise<{
+  httpServer: http.Server;
+  port: number;
+  close: () => Promise<void>;
+}> {
+  const db = getDb();
+  const app = express();
+  const httpServer = http.createServer(app);
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+
+  // Health endpoint
+  app.get('/api/health', (_req, res) => {
+    const sources = listSources(db);
+    res.json({
+      ok: true,
+      mode: 'lite-sqlite',
+      sourcesCount: sources.length,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Auth endpoints
+  app.get('/api/auth/status', (req, res) => {
+    const { enabled, envConfigured } = isPasswordProtectionActive();
+    res.json({
+      passwordEnabled: enabled,
+      envConfigured,
+      authenticated: isAuthenticated(req),
+    });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    const { enabled } = isPasswordProtectionActive();
+    if (enabled) {
+      res.status(409).json({ error: '访问密码已设置' });
+      return;
+    }
+    const password = String(req.body?.password || '').trim();
+    if (password.length < 4) {
+      res.status(400).json({ error: '密码长度至少为 4 位' });
+      return;
+    }
+    setSetting(db, 'admin_password_hash', hashPassword(password));
+    const appSettings = getAppSettings(db);
+    setSetting(db, 'app_settings', { ...appSettings, passwordEnabled: true });
+    const token = createSessionToken();
+    res.setHeader(
+      'Set-Cookie',
+      `beacon_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=604800`
+    );
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = req.ip || 'local';
+    if (!checkRateLimit(ip)) {
+      res.status(429).json({ error: '登录尝试过于频繁，请 1 分钟后重试' });
+      return;
+    }
+    const password = String(req.body?.password || '');
+    const envPass = process.env.APP_PASSWORD?.trim();
+    const storedHash = getSetting<string | null>(db, 'admin_password_hash', null);
+
+    let valid = false;
+    if (envPass) {
+      valid = password === envPass;
+    } else if (storedHash) {
+      valid = verifyPassword(password, storedHash);
+    } else {
+      valid = true;
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: '访问密码不正确' });
+      return;
+    }
+    const token = createSessionToken();
+    res.setHeader(
+      'Set-Cookie',
+      `beacon_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=604800`
+    );
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const cookies = parseCookies(req);
+    if (cookies.beacon_session) activeSessions.delete(cookies.beacon_session);
+    res.setHeader('Set-Cookie', 'beacon_session=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/disable', requireAuth, (_req, res) => {
+    if (process.env.APP_PASSWORD?.trim()) {
+      res.status(400).json({ error: '由环境变量 APP_PASSWORD 强制启用，请在 Secrets 中修改' });
+      return;
+    }
+    setSetting(db, 'admin_password_hash', null);
+    const appSettings = getAppSettings(db);
+    setSetting(db, 'app_settings', { ...appSettings, passwordEnabled: false });
+    res.json({ ok: true });
+  });
+
+  // Items API
+  app.get('/api/items', requireAuth, (req, res) => {
+    const view = String(req.query.view || 'inbox'); // inbox | must_read | saved | all
+    const unreadOnly = req.query.unread === 'true';
+    const category = req.query.category ? String(req.query.category) : '';
+    const sourceId = req.query.sourceId ? String(req.query.sourceId) : '';
+    const topic = req.query.topic ? String(req.query.topic) : '';
+    const sort = String(req.query.sort || 'score'); // score | latest
+    const q = req.query.q ? String(req.query.q).trim().toLowerCase() : '';
+
+    const settings = getAppSettings(db);
+    let items = listAllItems(db).filter((i) => !i.hidden);
+
+    if (view === 'saved') {
+      items = items.filter((i) => i.saved);
+    } else if (view === 'inbox' || unreadOnly) {
+      items = items.filter((i) => !i.read);
+    }
+
+    if (category && category !== 'all') {
+      items = items.filter(
+        (i) => i.primaryCategory === category || i.categories.some((c) => c.name === category)
+      );
+    }
+    if (sourceId) {
+      items = items.filter((i) => i.sourceId === sourceId);
+    }
+    if (topic) {
+      const tl = topic.toLowerCase();
+      items = items.filter(
+        (i) =>
+          i.topics.some((t) => t.toLowerCase().includes(tl)) ||
+          i.title.toLowerCase().includes(tl) ||
+          i.summary.toLowerCase().includes(tl)
+      );
+    }
+    if (q) {
+      items = items.filter(
+        (i) =>
+          i.title.toLowerCase().includes(q) ||
+          i.summary.toLowerCase().includes(q) ||
+          i.topics.some((t) => t.toLowerCase().includes(q))
+      );
+    }
+
+    if (sort === 'latest') {
+      items.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+    } else {
+      items = rerankWithDiversity(items, settings.maxPerSourcePerDay, settings.maxPerCluster);
+    }
+
+    if (view === 'must_read') {
+      items = items.slice(0, 5);
+    }
+
+    res.json({ items, total: items.length });
+  });
+
+  app.get('/api/items/:id', requireAuth, (req, res) => {
+    const item = getItemById(db, String(req.params.id));
+    if (!item) {
+      res.status(404).json({ error: '条目不存在' });
+      return;
+    }
+    const all = listAllItems(db).filter((i) => !i.hidden && i.id !== item.id);
+    const related = all
+      .filter(
+        (other) =>
+          other.primaryCategory === item.primaryCategory ||
+          other.topics.some((t) => item.topics.includes(t))
+      )
+      .slice(0, 3);
+    res.json({ item, related });
+  });
+
+  app.patch('/api/items/:id/state', requireAuth, (req, res) => {
+    const body = req.body as Partial<{
+      read: boolean;
+      saved: boolean;
+      hidden: boolean;
+      rating: number | null;
+      note: string;
+    }>;
+    const updated = updateItemState(db, String(req.params.id), body);
+    if (!updated) {
+      res.status(404).json({ error: '条目不存在' });
+      return;
+    }
+
+    // Update interest profile when user explicitly saves or marks read
+    if (body.saved === true || body.read === true) {
+      const profile = getInterestProfile(db);
+      const signal: FeedbackSignal = body.saved ? 'saved' : 'read';
+      const nextProfile = applyFeedbackToProfile(profile, updated, signal);
+      setSetting(db, 'interest_profile', nextProfile);
+    }
+
+    res.json({ item: updated });
+  });
+
+  app.post('/api/items/:id/enrich', requireAuth, async (req, res) => {
+    const item = getItemById(db, String(req.params.id));
+    if (!item) {
+      res.status(404).json({ error: '条目不存在' });
+      return;
+    }
+    try {
+      const profile = getInterestProfile(db);
+      const enriched = await enrichItemContent(
+        {
+          title: item.title,
+          cleanContent: item.cleanContent || item.rawContent || item.title,
+          sourceName: item.sourceName,
+          sourceCategory: item.primaryCategory,
+        },
+        profile,
+        { strict: true }
+      );
+      db.prepare(
+        `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
+         topics = ?, entities = ?, why_recommended = ?, reading_time_min = ? WHERE id = ?`
+      ).run(
+        enriched.summary,
+        JSON.stringify(enriched.keyPoints),
+        JSON.stringify(enriched.categories),
+        enriched.primaryCategory,
+        JSON.stringify(enriched.topics),
+        JSON.stringify(enriched.entities),
+        enriched.whyRecommended,
+        enriched.readingTimeMin,
+        item.id
+      );
+
+      const emb = await generateEmbedding(
+        `${item.title} ${enriched.summary} ${enriched.topics.join(' ')}`
+      );
+      saveEmbedding(db, item.id, emb.vector, emb.model);
+      recomputeAllItemScores();
+
+      const updated = getItemById(db, item.id);
+      res.json({ item: updated, usedAi: enriched.usedAi });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'AI 分析失败' });
+    }
+  });
+
+  // Sources API
+  app.get('/api/sources', requireAuth, (_req, res) => {
+    res.json({ sources: listSources(db) });
+  });
+
+  app.post('/api/sources', requireAuth, (req, res) => {
+    const body = req.body as Partial<IntelSource>;
+    const type = body.type || 'rss';
+    const name = String(body.name || '').trim();
+    const category = String(body.category || 'IT/编程').trim();
+    const config = (body.config && typeof body.config === 'object' ? body.config : {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (!name) {
+      res.status(400).json({ error: '请填写信息源名称' });
+      return;
+    }
+
+    const validation = validateSourceConfig(type, config);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const source: IntelSource = {
+      id: `src-${crypto.randomUUID().slice(0, 8)}`,
+      type,
+      name,
+      category,
+      config,
+      enabled: body.enabled ?? true,
+      schedule: String(body.schedule || '*/15 * * * *'),
+      priority: Number(body.priority || 4),
+      qualityRating: Number(body.qualityRating || 0.85),
+      cursor: null,
+      lastSyncAt: null,
+      lastError: null,
+      consecutiveFailures: 0,
+      createdAt: new Date().toISOString(),
+    };
+
+    insertSource(db, source);
+    res.status(201).json({ source });
+  });
+
+  app.patch('/api/sources/:id', requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const existing = listSources(db).find((s) => s.id === id);
+    if (!existing) {
+      res.status(404).json({ error: '信息源不存在' });
+      return;
+    }
+    const body = req.body as Partial<IntelSource>;
+    const nextConfig = body.config ?? existing.config;
+    const validation = validateSourceConfig(existing.type, nextConfig);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE sources SET name = ?, category = ?, config = ?, enabled = ?, schedule = ?, priority = ?, quality_rating = ?, consecutive_failures = ? WHERE id = ?`
+    ).run(
+      body.name ?? existing.name,
+      body.category ?? existing.category,
+      JSON.stringify(nextConfig),
+      (body.enabled ?? existing.enabled) ? 1 : 0,
+      body.schedule ?? existing.schedule,
+      body.priority ?? existing.priority,
+      body.qualityRating ?? existing.qualityRating,
+      body.enabled === true && !existing.enabled ? 0 : existing.consecutiveFailures,
+      id
+    );
+    const updated = listSources(db).find((s) => s.id === id);
+    res.json({ source: updated });
+  });
+
+  app.delete('/api/sources/:id', requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    db.prepare('DELETE FROM sources WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/sources/:id/sync', requireAuth, async (req, res) => {
+    try {
+      const report = await syncSingleSource(String(req.params.id));
+      res.json({ report });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : '同步失败' });
+    }
+  });
+
+  app.post('/api/sources/sync-all', requireAuth, async (_req, res) => {
+    const reports = await syncAllEnabledSources();
+    res.json({ reports });
+  });
+
+  app.post('/api/sources/preview', requireAuth, async (req, res) => {
+    const type = (req.body?.type || 'rss') as IntelSource['type'];
+    const config = (req.body?.config && typeof req.body.config === 'object'
+      ? req.body.config
+      : {}) as Record<string, unknown>;
+    const preview = await previewConnectorFetch(type, config);
+    res.json(preview);
+  });
+
+  app.post('/api/sources/import-opml', requireAuth, (req, res) => {
+    const opmlXml = String(req.body?.opmlXml || '').trim();
+    if (!opmlXml) {
+      res.status(400).json({ error: '请提供有效的 OPML 文件内容' });
+      return;
+    }
+    const feeds = parseOpmlFeeds(opmlXml);
+    if (feeds.length === 0) {
+      res.status(400).json({ error: '未在 OPML 中解析到合法的公开订阅地址' });
+      return;
+    }
+    const existing = listSources(db);
+    const existingUrls = new Set(
+      existing.map((s) => String(s.config?.url || '').trim().toLowerCase()).filter(Boolean)
+    );
+    let added = 0;
+    let skipped = 0;
+    for (const f of feeds.slice(0, 60)) {
+      if (existingUrls.has(f.xmlUrl.toLowerCase())) {
+        skipped++;
+        continue;
+      }
+      insertSource(db, {
+        id: `src-${crypto.randomUUID().slice(0, 8)}`,
+        type: 'rss',
+        name: f.title.slice(0, 80),
+        category: f.category,
+        config: { url: f.xmlUrl },
+        enabled: true,
+        schedule: '*/15 * * * *',
+        priority: 3,
+        qualityRating: 0.8,
+        cursor: null,
+        lastSyncAt: null,
+        lastError: null,
+        consecutiveFailures: 0,
+        createdAt: new Date().toISOString(),
+      });
+      existingUrls.add(f.xmlUrl.toLowerCase());
+      added++;
+    }
+    res.json({ added, skipped, totalParsed: feeds.length });
+  });
+
+  app.get('/api/sources/export-opml', requireAuth, (_req, res) => {
+    const sources = listSources(db);
+    const escapeXml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const outlines = sources
+      .map((s) => {
+        const xmlUrl =
+          s.type === 'youtube' && s.config.channel_id
+            ? `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(String(s.config.channel_id))}`
+            : String(s.config.url || '');
+        if (!xmlUrl) return '';
+        return `    <outline type="rss" text="${escapeXml(s.name)}" title="${escapeXml(s.name)}" category="${escapeXml(s.category)}" xmlUrl="${escapeXml(xmlUrl)}" />`;
+      })
+      .filter(Boolean)
+      .join('\n');
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head><title>BeaconDesk Subscriptions</title></head>\n  <body>\n${outlines}\n  </body>\n</opml>`;
+    res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="beacon-desk-sources.opml"');
+    res.send(opml);
+  });
+
+  app.post('/api/items/batch-enrich', requireAuth, async (req, res) => {
+    const limit = Number(req.body?.limit || 8);
+    const result = await batchEnrichItems(limit);
+    res.json(result);
+  });
+
+  // Credentials Vault API (encrypted at rest; never returns raw secrets)
+  app.get('/api/credentials', requireAuth, (_req, res) => {
+    res.json({ credentialsStatus: getConnectorCredentialsStatus(db) });
+  });
+
+  app.patch('/api/credentials', requireAuth, (req, res) => {
+    const body = (req.body || {}) as Partial<{
+      youtubeApiKey: string;
+      xBearerToken: string;
+      feedlyToken: string;
+      telegramBotToken: string;
+      emailUser: string;
+      emailPassword: string;
+    }>;
+    const credentialsStatus = saveConnectorSecrets(db, body);
+    res.json({ credentialsStatus });
+  });
+
+  // Categories
+  app.get('/api/categories', requireAuth, (_req, res) => {
+    const items = listAllItems(db).filter((i) => !i.hidden);
+    const counts: Record<string, { total: number; unread: number }> = {};
+    for (const it of items) {
+      if (!counts[it.primaryCategory]) counts[it.primaryCategory] = { total: 0, unread: 0 };
+      counts[it.primaryCategory].total++;
+      if (!it.read) counts[it.primaryCategory].unread++;
+    }
+    res.json({ categories: counts });
+  });
+
+  // Digests
+  app.get('/api/digests', requireAuth, (_req, res) => {
+    res.json({ digests: listDigests(db, 14) });
+  });
+
+  app.get('/api/digests/latest', requireAuth, (_req, res) => {
+    const digests = listDigests(db, 1);
+    res.json({ digest: digests[0] ?? null });
+  });
+
+  app.post('/api/digests/generate', requireAuth, async (_req, res) => {
+    const digest = await generateDailyDigest();
+    res.json({ digest });
+  });
+
+  // Search & RAG Q&A
+  app.get('/api/search', requireAuth, async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const mode = String(req.query.mode || 'hybrid') as 'hybrid' | 'keyword' | 'semantic';
+    const days = Number(req.query.days || 0);
+
+    let items = listAllItems(db).filter((i) => !i.hidden);
+    if (days > 0) {
+      const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+      items = items.filter((i) => Date.parse(i.publishedAt) >= cutoff);
+    }
+
+    const embeddingsMap = loadEmbeddingsMap(db);
+    let queryEmbedding: number[] | undefined;
+    if (q && (mode === 'semantic' || mode === 'hybrid')) {
+      const emb = await generateEmbedding(q);
+      // Only use external embedding if dimensions match stored embeddings
+      const firstStored = embeddingsMap.values().next().value as number[] | undefined;
+      if (!firstStored || firstStored.length === emb.vector.length) {
+        queryEmbedding = emb.vector;
+      }
+    }
+
+    const hits = searchIntelItems(items, q, { mode, embeddingsMap, queryEmbedding });
+    res.json({ hits, total: hits.length });
+  });
+
+  app.post('/api/qa', requireAuth, async (req, res) => {
+    const question = String(req.body?.question || '').trim();
+    if (!question) {
+      res.status(400).json({ error: '请输入要查询的问题' });
+      return;
+    }
+    const items = listAllItems(db).filter((i) => !i.hidden);
+    const embeddingsMap = loadEmbeddingsMap(db);
+    const hits = searchIntelItems(items, question, { mode: 'hybrid', embeddingsMap });
+    const topItems = (hits.length > 0 ? hits.map((h) => h.item) : items).slice(0, 5);
+
+    try {
+      const result = await answerKnowledgeQuery(question, topItems);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '问答请求失败' });
+    }
+  });
+
+  // Feedback learning
+  app.post('/api/feedback', requireAuth, (req, res) => {
+    const itemId = String(req.body?.itemId || '');
+    const signal = String(req.body?.signal || '') as FeedbackSignal;
+    const validSignals: FeedbackSignal[] = ['useful', 'not_useful', 'not_interested', 'saved', 'read'];
+    if (!validSignals.includes(signal)) {
+      res.status(400).json({ error: '无效的反馈信号' });
+      return;
+    }
+    const item = getItemById(db, itemId);
+    if (!item) {
+      res.status(404).json({ error: '条目不存在' });
+      return;
+    }
+
+    const ratingMap: Partial<Record<FeedbackSignal, number>> = {
+      useful: 1,
+      not_useful: -1,
+      not_interested: -2,
+    };
+    const patch: Parameters<typeof updateItemState>[2] = {};
+    if (ratingMap[signal] !== undefined) patch.rating = ratingMap[signal];
+    if (signal === 'not_interested') patch.hidden = true;
+    const updatedItem = updateItemState(db, itemId, patch);
+
+    const profile = getInterestProfile(db);
+    const nextProfile = applyFeedbackToProfile(profile, item, signal);
+    setSetting(db, 'interest_profile', nextProfile);
+    recomputeAllItemScores();
+
+    res.json({ item: updatedItem, profile: nextProfile });
+  });
+
+  // Stats & Jobs
+  app.get('/api/stats', requireAuth, (_req, res) => {
+    const items = listAllItems(db).filter((i) => !i.hidden);
+    const sources = listSources(db);
+    const settings = getAppSettings(db);
+    const llm = getLlmUsageSummary(db);
+
+    const categoryCounts: Record<string, number> = {};
+    for (const it of items) {
+      categoryCounts[it.primaryCategory] = (categoryCounts[it.primaryCategory] ?? 0) + 1;
+    }
+
+    const stats: UsageStats = {
+      totalItems: items.length,
+      unreadCount: items.filter((i) => !i.read).length,
+      savedCount: items.filter((i) => i.saved).length,
+      mustReadCount: Math.min(5, items.filter((i) => !i.read).length),
+      dedupedClusters: items.reduce((acc, i) => acc + i.duplicateSources.length, 0),
+      activeSources: sources.filter((s) => s.enabled).length,
+      failingSources: sources.filter((s) => s.consecutiveFailures >= 3).length,
+      llmCallsToday: llm.callsToday,
+      llmTokensMonth: llm.tokensMonth,
+      llmCostMonthUsd: llm.costMonthUsd,
+      monthlyBudgetUsd: settings.monthlyBudgetUsd,
+      categoryCounts,
+    };
+    res.json({ stats });
+  });
+
+  app.get('/api/jobs', requireAuth, (_req, res) => {
+    res.json({ jobs: listJobs(db, 50) });
+  });
+
+  // Settings, LLM Provider, Notifications & Data Portability
+  app.get('/api/scheduler', requireAuth, (_req, res) => {
+    res.json({ scheduler: getSchedulerStatus() });
+  });
+
+  app.post('/api/llm/test', requireAuth, async (req, res) => {
+    const body = (req.body || {}) as {
+      provider?: LlmProviderId;
+      baseUrl?: string;
+      model?: string;
+      apiKey?: string;
+    };
+    const result = await testLlmConnection(body);
+    res.json(result);
+  });
+
+  app.post('/api/notifications/test', requireAuth, async (_req, res) => {
+    const digests = listDigests(db, 1);
+    if (digests.length === 0) {
+      res.status(400).json({ error: '请先生成一份简报再测试推送' });
+      return;
+    }
+    const result = await dispatchDigestNotification(digests[0], true);
+    res.json(result);
+  });
+
+  app.get('/api/settings', requireAuth, (_req, res) => {
+    res.json({
+      appSettings: getAppSettings(db),
+      interestProfile: getInterestProfile(db),
+      rankingWeights: getRankingWeights(db),
+      llmConfig: getPublicLlmConfig(db),
+      notificationConfig: getPublicNotificationConfig(db),
+      credentialsStatus: getConnectorCredentialsStatus(db),
+      scheduler: getSchedulerStatus(),
+    });
+  });
+
+  app.patch('/api/settings', requireAuth, (req, res) => {
+    const body = req.body as Partial<{
+      appSettings: Partial<AppSettings>;
+      interestProfile: Partial<InterestProfile>;
+      rankingWeights: Partial<RankingWeights>;
+      llmConfig: Partial<{
+        provider: LlmProviderId;
+        baseUrl: string;
+        model: string;
+        fastModel: string;
+        temperature: number;
+        embeddingMode: EmbeddingMode;
+        embeddingModel: string;
+        apiKey: string;
+        clearApiKey: boolean;
+      }>;
+      notificationConfig: Partial<{
+        enabled: boolean;
+        webhookUrl: string;
+        telegramChatId: string;
+        telegramBotToken: string;
+        quietHoursStart: string;
+        quietHoursEnd: string;
+        maxAlertsPerDay: number;
+      }>;
+    }>;
+
+    if (body.llmConfig) {
+      const targetProvider = body.llmConfig.provider ?? getPublicLlmConfig(db).provider;
+      if (body.llmConfig.baseUrl !== undefined && targetProvider !== 'gemini') {
+        const check = validateLlmBaseUrl(targetProvider, body.llmConfig.baseUrl);
+        if (!check.ok) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+      }
+      saveLlmConfig(db, body.llmConfig);
+    }
+
+    if (body.notificationConfig) {
+      if (body.notificationConfig.webhookUrl) {
+        const wCheck = validateExternalFetchUrl(body.notificationConfig.webhookUrl);
+        if (!wCheck.ok) {
+          res.status(400).json({ error: `Webhook 地址安全校验未通过：${wCheck.reason}` });
+          return;
+        }
+      }
+      saveNotificationConfig(db, body.notificationConfig);
+    }
+
+    if (body.appSettings) {
+      const curr = getAppSettings(db);
+      setSetting(db, 'app_settings', { ...curr, ...body.appSettings });
+    }
+    if (body.interestProfile) {
+      const curr = getInterestProfile(db);
+      setSetting(db, 'interest_profile', { ...curr, ...body.interestProfile });
+      recomputeAllItemScores();
+    }
+    if (body.rankingWeights) {
+      const curr = getRankingWeights(db);
+      setSetting(db, 'ranking_weights', { ...curr, ...body.rankingWeights });
+      recomputeAllItemScores();
+    }
+
+    res.json({
+      appSettings: getAppSettings(db),
+      interestProfile: getInterestProfile(db),
+      rankingWeights: getRankingWeights(db),
+      llmConfig: getPublicLlmConfig(db),
+      notificationConfig: getPublicNotificationConfig(db),
+      credentialsStatus: getConnectorCredentialsStatus(db),
+      scheduler: getSchedulerStatus(),
+    });
+  });
+
+  app.post('/api/export', requireAuth, (_req, res) => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      sources: listSources(db),
+      items: listAllItems(db),
+      digests: listDigests(db, 30),
+      interestProfile: getInterestProfile(db),
+      rankingWeights: getRankingWeights(db),
+      appSettings: getAppSettings(db),
+    };
+    res.json(payload);
+  });
+
+  app.post('/api/reset-demo', requireAuth, (_req, res) => {
+    resetToSeedData();
+    res.json({ ok: true });
+  });
+
+  // Mount Vite middleware in dev or serve dist in prod/desktop
+  let viteServerClose: (() => Promise<void>) | null = null;
+  if (process.env.NODE_ENV === 'production' || options.isDesktop) {
+    const distDir = path.resolve(
+      options.staticDir || process.env.BEACON_STATIC_DIR || path.join(process.cwd(), 'dist')
+    );
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: hmrDisabled ? false : { server: httpServer },
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    viteServerClose = () => vite.close();
+    if (hmrDisabled) {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed) {
+            next();
+            return;
+          }
+          const code = transformed.code.replace(
+            /let wsTransport = createWebSocketModuleRunnerTransport\(\{[\s\S]*?\}\);/,
+            'let wsTransport = { async connect() {}, async disconnect() {}, send() {} };'
+          );
+          res
+            .status(200)
+            .set({ 'Content-Type': 'application/javascript; charset=utf-8' })
+            .end(code);
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
+    app.use(vite.middlewares);
+    app.use('*', async (req, res, next) => {
+      try {
+        const url = req.originalUrl;
+        if (url.startsWith('/api/')) {
+          next();
+          return;
+        }
+        const htmlPath = path.resolve(process.cwd(), 'index.html');
+        const template = fs.readFileSync(htmlPath, 'utf-8');
+        const transformed = await vite.transformIndexHtml(url, template);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
+
+  const listenHost = options.host ?? '0.0.0.0';
+  const listenPort = options.port ?? PORT;
+
+  return await new Promise((resolve) => {
+    httpServer.listen(listenPort, listenHost, () => {
+      const addr = httpServer.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+      startBackgroundScheduler();
+      console.log(`BeaconDesk server listening on http://${listenHost}:${actualPort}`);
+      resolve({
+        httpServer,
+        port: actualPort,
+        close: async () => {
+          stopBackgroundScheduler();
+          if (viteServerClose) await viteServerClose();
+          await new Promise<void>((resClose) => {
+            httpServer.close(() => resClose());
+            httpServer.closeAllConnections?.();
+          });
+        },
+      });
+    });
+  });
+}
+
+if (process.env.BEACON_EMBEDDED !== '1') {
+  startServer();
+}
