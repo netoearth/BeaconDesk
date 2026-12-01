@@ -22,6 +22,8 @@ const state: SchedulerStatus = {
 
 let timerHandle: ReturnType<typeof setInterval> | null = null;
 let ticking = false;
+let activeTickPromise: Promise<void> | null = null;
+let stopRequested = false;
 
 function parseScheduleIntervalMinutes(schedule: string): number {
   const s = schedule.trim();
@@ -160,6 +162,7 @@ async function runSchedulerTick(): Promise<void> {
     const sources = listSources(db).filter((s) => s.enabled);
 
     for (const s of sources) {
+      if (stopRequested) return;
       const intervalMin = parseScheduleIntervalMinutes(s.schedule);
       // Exponential-like backoff per PRD §4.9: 3+ failures -> at least 30m backoff
       const effectiveIntervalMin = s.consecutiveFailures >= 3 ? Math.max(30, intervalMin) : s.consecutiveFailures >= 1 ? Math.max(5, intervalMin) : intervalMin;
@@ -200,20 +203,27 @@ async function runSchedulerTick(): Promise<void> {
 
 export function startBackgroundScheduler(): void {
   if (timerHandle) return;
+  stopRequested = false;
   state.running = true;
   // Run check every 60 seconds (never immediately blocks server boot)
   timerHandle = setInterval(() => {
-    void runSchedulerTick();
+    activeTickPromise = runSchedulerTick().finally(() => {
+      activeTickPromise = null;
+    });
   }, 60_000);
   timerHandle.unref?.();
 }
 
-export function stopBackgroundScheduler(): void {
+export async function stopBackgroundScheduler(): Promise<void> {
+  stopRequested = true;
   if (timerHandle) {
     clearInterval(timerHandle);
     timerHandle = null;
   }
   state.running = false;
+  if (activeTickPromise) {
+    await activeTickPromise.catch(() => {});
+  }
 }
 
 export function getSchedulerStatus(): SchedulerStatus {

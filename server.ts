@@ -32,6 +32,7 @@ import { previewConnectorFetch, validateSourceConfig } from './src/server/connec
 import {
   addCategory,
   bulkDeleteSources,
+  closeDb,
   deleteCategory,
   getAppSettings,
   getCategories,
@@ -1141,12 +1142,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         httpServer,
         port: actualPort,
         close: async () => {
-          stopBackgroundScheduler();
+          await stopBackgroundScheduler();
           if (viteServerClose) await viteServerClose();
           await new Promise<void>((resClose) => {
             httpServer.close(() => resClose());
             httpServer.closeAllConnections?.();
           });
+          closeDb();
         },
       });
     });

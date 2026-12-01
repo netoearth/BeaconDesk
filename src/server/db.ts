@@ -53,6 +53,22 @@ export function getDb(): DatabaseSync {
   return db;
 }
 
+export function closeDb(): void {
+  if (!dbInstance) return;
+  const db = dbInstance;
+  dbInstance = null;
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors if database is already closing or read-only
+  }
+  try {
+    db.close();
+  } catch {
+    // Ignore if already closed
+  }
+}
+
 function initSchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS sources (

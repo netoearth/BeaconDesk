@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { closeDb } from './db';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beacondesk-test-'));
 process.env.BEACON_DATA_DIR = tempDir;
@@ -175,6 +176,7 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
     assert.ok(typeof digest.editorNote === 'string' && digest.editorNote.length > 0);
   } finally {
     await srv.close();
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    closeDb();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
