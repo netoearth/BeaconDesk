@@ -19,7 +19,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/core/core.test.ts",
+    "test": "tsx --test src/core/core.test.ts src/server/server.test.ts",
     "desktop:build": "node scripts/build-desktop.mjs",
     "desktop:pack": "npm run desktop:build && electron-builder --config electron-builder.yml --dir",
     "desktop:dist": "npm run desktop:build && electron-builder --config electron-builder.yml"

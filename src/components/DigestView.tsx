@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Copy, ExternalLink, Loader2, Sparkles } from 'lucide-react';
+import { Copy, ExternalLink, Lightbulb, Loader2, Sparkles, TrendingUp } from 'lucide-react';
 import type { DailyDigest } from '../core/types';
 import { apiRequest } from '../utils/api';
 import { safeExternalHref } from '../utils/format';
@@ -17,6 +17,7 @@ export const DigestView: React.FC<DigestViewProps> = ({
 }) => {
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [generating, setGenerating] = useState(false);
+  const [enrichFirst, setEnrichFirst] = useState(true);
   const [copied, setCopied] = useState(false);
 
   const active = digests[selectedIdx] ?? digests[0] ?? null;
@@ -24,7 +25,10 @@ export const DigestView: React.FC<DigestViewProps> = ({
   const handleGenerate = async () => {
     setGenerating(true);
     try {
-      await apiRequest('/api/digests/generate', { method: 'POST' });
+      await apiRequest('/api/digests/generate', {
+        method: 'POST',
+        body: JSON.stringify({ enrichFirst }),
+      });
       await onRefresh();
       setSelectedIdx(0);
     } finally {
@@ -34,10 +38,31 @@ export const DigestView: React.FC<DigestViewProps> = ({
 
   const handleCopyMarkdown = async () => {
     if (!active) return;
+    const trendSection =
+      active.keyTrends && active.keyTrends.length > 0
+        ? [
+            '',
+            '## 核心趋势脉络',
+            ...active.keyTrends.map((t) => `- **${t.theme}**：${t.summary}`),
+          ]
+        : [];
+    const actionSection =
+      active.actionItems && active.actionItems.length > 0
+        ? [
+            '',
+            '## 行动建议与关注信号',
+            ...active.actionItems.map((a, i) => `${i + 1}. ${a}`),
+          ]
+        : [];
+    const editorSection = active.editorNote ? ['', `> 主编观察：${active.editorNote}`] : [];
+
     const lines: string[] = [
       `# ${active.headline}`,
       '',
       active.overview,
+      ...editorSection,
+      ...trendSection,
+      ...actionSection,
       '',
       '## 今日必读（Top 5）',
       ...active.mustRead.map(
@@ -60,14 +85,24 @@ export const DigestView: React.FC<DigestViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
-            每日情报简报
+            每日情报简报（AI 综合整理）
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-            按今日必读、分类速览与稍后阅读结构化整理，支持归档回溯与 Markdown 导出推送。
+            自动及手动简报均支持调用 AI 提炼跨源趋势脉络、行动建议与主编观察，支持归档回溯与 Markdown 导出。
           </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <label className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300 mr-1">
+            <input
+              type="checkbox"
+              checked={enrichFirst}
+              onChange={(e) => setEnrichFirst(e.target.checked)}
+              className="h-3.5 w-3.5 accent-teal-700"
+            />
+            生成前 AI 深度处理未读条目
+          </label>
+
           {digests.length > 1 && (
             <select
               aria-label="选择简报归档"
@@ -105,7 +140,7 @@ export const DigestView: React.FC<DigestViewProps> = ({
             ) : (
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            立即生成今日简报
+            {generating ? 'AI 生成简报中...' : '立即生成今日简报'}
           </button>
         </div>
       </div>
@@ -117,9 +152,16 @@ export const DigestView: React.FC<DigestViewProps> = ({
       ) : (
         <div className="space-y-6">
           {/* Digest Overview Header */}
-          <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-6 space-y-2.5">
-            <div className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-              生成时间：{active.generatedAt.slice(0, 16).replace('T', ' ')} · 已处理 {active.totalProcessed} 条 · 去重合并 {active.totalDeduped} 组
+          <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
+              <span>
+                生成时间：{active.generatedAt.slice(0, 16).replace('T', ' ')} · 已处理 {active.totalProcessed} 条 · 去重合并 {active.totalDeduped} 组
+              </span>
+              <span className="font-mono text-[11px] text-teal-800 dark:text-teal-300">
+                {active.usedAi
+                  ? `AI 深度综合 · ${active.modelUsed || 'LLM'}`
+                  : '本地规则摘要（配置大模型密钥后自动升级）'}
+              </span>
             </div>
             <h3 className="text-lg font-bold text-neutral-900 dark:text-neutral-100">
               {active.headline}
@@ -127,7 +169,59 @@ export const DigestView: React.FC<DigestViewProps> = ({
             <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">
               {active.overview}
             </p>
+            {active.editorNote && (
+              <div className="rounded-lg border border-teal-200/70 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/20 px-4 py-2.5 text-xs leading-relaxed text-teal-900 dark:text-teal-200">
+                <span className="font-semibold">AI 主编观察：</span>
+                {active.editorNote}
+              </div>
+            )}
           </section>
+
+          {/* AI Trend Clusters & Action Items */}
+          {((active.keyTrends && active.keyTrends.length > 0) ||
+            (active.actionItems && active.actionItems.length > 0)) && (
+            <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {active.keyTrends && active.keyTrends.length > 0 && (
+                <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                    <TrendingUp className="h-4 w-4 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+                    核心趋势脉络（{active.keyTrends.length}）
+                  </div>
+                  <div className="space-y-3">
+                    {active.keyTrends.map((trend, idx) => (
+                      <div key={idx} className="space-y-1 border-l-2 border-teal-600/60 pl-3">
+                        <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                          {trend.theme}
+                        </div>
+                        <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
+                          {trend.summary}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {active.actionItems && active.actionItems.length > 0 && (
+                <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                    <Lightbulb className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                    行动建议与关注信号
+                  </div>
+                  <ul className="space-y-2 text-xs text-neutral-700 dark:text-neutral-300">
+                    {active.actionItems.map((act, idx) => (
+                      <li key={idx} className="flex items-start gap-2 leading-relaxed">
+                        <span className="font-mono text-teal-700 dark:text-teal-400 shrink-0">
+                          0{idx + 1}.
+                        </span>
+                        <span>{act}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Must Read Top 5 */}
           <section className="space-y-3">

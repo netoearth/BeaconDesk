@@ -2,9 +2,13 @@ import crypto from 'node:crypto';
 import { findDuplicateMatch, mergeDuplicateSourceRef } from '../core/dedup';
 import { rerankWithDiversity, scoreIntelItem } from '../core/ranking';
 import type { DailyDigest, DigestItemRef, IntelItem, IntelSource, JobRecord } from '../core/types';
-import { detectLanguage, estimateReadingTimeMinutes } from '../core/urlAndSanitize';
+import {
+  detectLanguage,
+  estimateReadingTimeMinutes,
+  validateExternalFetchUrl,
+} from '../core/urlAndSanitize';
 import { enrichItemContent, generateEmbedding, synthesizeDigestSummary } from './ai';
-import { fetchFromConnector } from './connectors';
+import { fetchFromConnector, previewConnectorFetch } from './connectors';
 import {
   getAppSettings,
   getDb,
@@ -280,7 +284,16 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
   const unreadOrRecent = reranked.filter((i) => !i.read);
   const pool = unreadOrRecent.length >= 5 ? unreadOrRecent : reranked;
   const mustReadItems = pool.slice(0, 5);
-  const mustRead = mustReadItems.map(toRef);
+  const profile = getInterestProfile(db);
+  const synth = await synthesizeDigestSummary(mustReadItems, pool.slice(0, 14), profile);
+
+  const mustRead = mustReadItems.map((it) => {
+    const ref = toRef(it);
+    if (synth.mustReadReasons[it.id]) {
+      ref.whyRecommended = synth.mustReadReasons[it.id];
+    }
+    return ref;
+  });
 
   const quickBrowse: Record<string, DigestItemRef[]> = {};
   const categorySpotlight: Record<string, DigestItemRef> = {};
@@ -295,7 +308,6 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
     }
   }
 
-  const synth = await synthesizeDigestSummary(mustReadItems);
   const now = new Date();
   const periodStart = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
   const totalDeduped = items.reduce((acc, it) => acc + it.duplicateSources.length, 0);
@@ -307,6 +319,11 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
     generatedAt: now.toISOString(),
     headline: synth.headline,
     overview: synth.overview,
+    usedAi: synth.usedAi,
+    modelUsed: synth.modelUsed,
+    keyTrends: synth.keyTrends,
+    actionItems: synth.actionItems,
+    editorNote: synth.editorNote,
     mustRead,
     quickBrowse,
     readLater: items.filter((i) => i.saved).slice(0, 10).map(toRef),
@@ -398,5 +415,75 @@ export async function batchEnrichItems(limit = 10): Promise<{
     recomputeAllItemScores();
   }
   return { processed, succeeded, failed, lastError };
+}
+
+export async function validateSourcesBatch(options?: {
+  sourceIds?: string[];
+  probeNetwork?: boolean;
+  limit?: number;
+}): Promise<{
+  checked: number;
+  valid: number;
+  invalid: number;
+  invalidIds: string[];
+}> {
+  const db = getDb();
+  const allSources = listSources(db);
+  const maxCheck = Math.min(200, Math.max(1, options?.limit ?? 80));
+  const targets =
+    options?.sourceIds && options.sourceIds.length > 0
+      ? allSources.filter((s) => options.sourceIds!.includes(s.id)).slice(0, maxCheck)
+      : allSources.slice(0, maxCheck);
+
+  const probeNetwork = options?.probeNetwork !== false;
+  const invalidIds: string[] = [];
+  let valid = 0;
+
+  const checkOne = async (s: IntelSource) => {
+    // 1. Validate local config / URL syntax + SSRF rules
+    if (s.type === 'rss' || s.type === 'news_site') {
+      const url = String(s.config?.url || '').trim();
+      const check = validateExternalFetchUrl(url);
+      if (!check.ok) {
+        db.prepare('UPDATE sources SET last_error = ?, consecutive_failures = MAX(consecutive_failures, 3) WHERE id = ?').run(
+          check.reason,
+          s.id
+        );
+        invalidIds.push(s.id);
+        return;
+      }
+    }
+
+    if (!probeNetwork) {
+      valid++;
+      return;
+    }
+
+    const preview = await previewConnectorFetch(s.type, s.config);
+    if (preview.ok && preview.entriesCount > 0) {
+      db.prepare('UPDATE sources SET last_error = NULL, consecutive_failures = 0 WHERE id = ?').run(s.id);
+      valid++;
+    } else {
+      const errMsg = preview.error || '未解析到任何有效条目（可能已失效或格式不支持）';
+      db.prepare('UPDATE sources SET last_error = ?, consecutive_failures = consecutive_failures + 1 WHERE id = ?').run(
+        errMsg.slice(0, 240),
+        s.id
+      );
+      invalidIds.push(s.id);
+    }
+  };
+
+  // Bounded concurrency pool of 8
+  const concurrency = 8;
+  for (let i = 0; i < targets.length; i += concurrency) {
+    await Promise.all(targets.slice(i, i + concurrency).map((s) => checkOne(s)));
+  }
+
+  return {
+    checked: targets.length,
+    valid,
+    invalid: invalidIds.length,
+    invalidIds,
+  };
 }
 

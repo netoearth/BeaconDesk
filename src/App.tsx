@@ -15,8 +15,10 @@ import {
   Sun,
 } from 'lucide-react';
 import type { FeedbackSignal } from './core/ranking';
+import { DEFAULT_CATEGORIES } from './core/llmConfig';
 import type {
   AppSettings,
+  CategoryStats,
   ConnectorCredentialsStatus,
   DailyDigest,
   IntelItem,
@@ -90,6 +92,8 @@ export default function App() {
   const [notificationConfig, setNotificationConfig] = useState<NotificationConfig | null>(null);
   const [credentialsStatus, setCredentialsStatus] = useState<ConnectorCredentialsStatus | null>(null);
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
+  const [managedCategories, setManagedCategories] = useState<string[]>(DEFAULT_CATEGORIES);
+  const [categoryStats, setCategoryStats] = useState<Record<string, CategoryStats>>({});
 
   const [loadingItems, setLoadingItems] = useState(true);
   const [itemsError, setItemsError] = useState<string | null>(null);
@@ -136,9 +140,10 @@ export default function App() {
 
   const loadWorkspaceMeta = useCallback(async () => {
     try {
-      const [allRes, srcRes, digRes, jobRes, statRes, setRes] = await Promise.all([
+      const [allRes, srcRes, catRes, digRes, jobRes, statRes, setRes] = await Promise.all([
         apiRequest<{ items: IntelItem[] }>('/api/items?view=all'),
         apiRequest<{ sources: IntelSource[] }>('/api/sources'),
+        apiRequest<{ categories: Record<string, CategoryStats>; list?: string[] }>('/api/categories'),
         apiRequest<{ digests: DailyDigest[] }>('/api/digests'),
         apiRequest<{ jobs: JobRecord[] }>('/api/jobs'),
         apiRequest<{ stats: UsageStats }>('/api/stats'),
@@ -154,6 +159,10 @@ export default function App() {
       ]);
       setAllItemsCache(allRes.items);
       setSources(srcRes.sources);
+      if (Array.isArray(catRes.list) && catRes.list.length > 0) {
+        setManagedCategories(catRes.list);
+      }
+      setCategoryStats(catRes.categories || {});
       setDigests(digRes.digests);
       setJobs(jobRes.jobs);
       setStats(statRes.stats);
@@ -364,12 +373,15 @@ export default function App() {
   ]);
 
   const categoriesList = useMemo(() => {
-    const set = new Set<string>(['AI/大模型', 'IT/编程', '财经/投资', '网络安全', '产品/设计']);
+    const set = new Set<string>(managedCategories.length > 0 ? managedCategories : DEFAULT_CATEGORIES);
     for (const it of allItemsCache) {
       if (it.primaryCategory) set.add(it.primaryCategory);
     }
+    for (const s of sources) {
+      if (s.category) set.add(s.category);
+    }
     return [...set];
-  }, [allItemsCache]);
+  }, [managedCategories, allItemsCache, sources]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -636,7 +648,11 @@ export default function App() {
           {section === 'categories' && interestProfile && (
             <CategoriesView
               items={allItemsCache}
+              sources={sources}
+              categories={categoriesList}
+              categoryStats={categoryStats}
               profile={interestProfile}
+              onRefresh={refreshAll}
               onUpdateTrackedTopics={async (trackedTopics) => {
                 const res = await apiRequest<{ interestProfile: InterestProfile }>('/api/settings', {
                   method: 'PATCH',
@@ -655,6 +671,7 @@ export default function App() {
           {section === 'sources' && (
             <SourcesView
               sources={sources}
+              categories={categoriesList}
               credentialsStatus={credentialsStatus}
               onRefresh={refreshAll}
             />

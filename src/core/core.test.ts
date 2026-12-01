@@ -23,7 +23,9 @@ import { searchIntelItems } from './search';
 import {
   extractJsonFromLlmText,
   maskSecret,
+  normalizeFeedUrlForDedup,
   parseOpmlFeeds,
+  parseOpmlFeedsDetailed,
   validateLlmBaseUrl,
 } from './llmConfig';
 import type { IntelItem, InterestProfile } from './types';
@@ -307,4 +309,40 @@ test('LLM config validation, DeepSeek reasoning JSON extraction, secret masking,
   assert.equal(feeds[0].title, '阮一峰的网络日志');
   assert.equal(feeds[0].category, 'AI/大模型');
 });
+
+test('688-feed OPML parser preserves category attributes, deduplicates canonical URLs, and counts invalid feeds', () => {
+  const uniqueOutlines = Array.from({ length: 684 }, (_, idx) => {
+    const folderCat = idx % 2 === 0 ? '科技产业' : '';
+    const attr = folderCat ? ` category="${folderCat}"` : '';
+    const attrName = idx % 3 === 0 ? 'xmlurl' : 'xmlUrl';
+    return `<outline type="rss" text="Feed ${idx + 1}" title="Feed ${idx + 1}"${attr} ${attrName}="https://feed-${idx + 1}.example.com/rss.xml?utm_source=opml" />`;
+  });
+
+  // Add 2 internal duplicate URLs (different tracking param / trailing slash) and 2 invalid URLs => 688 total outlines
+  const largeOpml = `<?xml version="1.0" encoding="UTF-8"?>
+  <opml version="2.0">
+    <body>
+      <outline text="AI/大模型" title="AI/大模型">
+        ${uniqueOutlines.join('\n        ')}
+        <outline type="rss" text="Dup 1" xmlUrl="https://feed-1.example.com/rss.xml/" />
+        <outline type="rss" text="Dup 2" xmlUrl="https://FEED-2.EXAMPLE.COM/rss.xml" />
+        <outline type="rss" text="Bad Local" xmlUrl="http://127.0.0.1:9000/feed.xml" />
+        <outline type="rss" text="Bad Proto" xmlUrl="ftp://example.com/feed.xml" />
+      </outline>
+    </body>
+  </opml>`;
+
+  const parsed = parseOpmlFeedsDetailed(largeOpml);
+  assert.equal(parsed.totalOutlinesWithUrl, 688);
+  assert.equal(parsed.feeds.length, 684);
+  assert.equal(parsed.internalDuplicates, 2);
+  assert.equal(parsed.invalidCount, 2);
+  assert.equal(parsed.feeds[0].category, '科技产业');
+  assert.equal(parsed.feeds[1].category, 'AI/大模型');
+  assert.equal(
+    normalizeFeedUrlForDedup('https://Example.COM/rss.xml/?utm_source=feedly'),
+    'https://example.com/rss.xml'
+  );
+});
+
 

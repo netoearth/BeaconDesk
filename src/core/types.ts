@@ -182,6 +182,12 @@ export interface DigestItemRef {
   readingTimeMin: number;
 }
 
+export interface DigestTrendCluster {
+  theme: string;
+  summary: string;
+  itemIds: string[];
+}
+
 export interface DailyDigest {
   id: string;
   periodStart: string;
@@ -189,12 +195,33 @@ export interface DailyDigest {
   generatedAt: string;
   headline: string;
   overview: string;
+  usedAi?: boolean;
+  modelUsed?: string;
+  keyTrends?: DigestTrendCluster[];
+  actionItems?: string[];
+  editorNote?: string;
   mustRead: DigestItemRef[];
   quickBrowse: Record<string, DigestItemRef[]>;
   readLater: DigestItemRef[];
   categorySpotlight: Record<string, DigestItemRef>;
   totalProcessed: number;
   totalDeduped: number;
+}
+
+export interface CategoryStats {
+  total: number;
+  unread: number;
+  sourceCount: number;
+}
+
+export interface AutoOrganizeResult {
+  usedAi: boolean;
+  modelUsed: string;
+  sourcesUpdated: number;
+  itemsUpdated: number;
+  newCategoriesCreated: string[];
+  newTopicsAdded: string[];
+  summary: string;
 }
 
 export interface JobRecord {

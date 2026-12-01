@@ -2,7 +2,7 @@ import type { DailyDigest } from '../core/types';
 import { validateExternalFetchUrl } from '../core/urlAndSanitize';
 import { safeExternalFetch } from './connectors';
 import { getAppSettings, getDb, getNotificationConfig, listDigests, listSources } from './db';
-import { generateDailyDigest, syncSingleSource } from './pipeline';
+import { batchEnrichItems, generateDailyDigest, syncSingleSource } from './pipeline';
 
 export interface SchedulerStatus {
   running: boolean;
@@ -60,10 +60,16 @@ export async function dispatchDigestNotification(digest: DailyDigest, forceTest 
   const channels: string[] = [];
   const errors: string[] = [];
 
+  const trendLines =
+    digest.keyTrends && digest.keyTrends.length > 0
+      ? ['', '核心趋势：', ...digest.keyTrends.slice(0, 3).map((t) => `• ${t.theme}：${t.summary}`)]
+      : [];
+
   const textSummary = [
     `📡 ${digest.headline}`,
     '',
     digest.overview,
+    ...trendLines,
     '',
     '今日必读 Top 3：',
     ...digest.mustRead.slice(0, 3).map((m, i) => `${i + 1}. ${m.title} (${m.sourceName})\n${m.url}`),
@@ -174,6 +180,11 @@ async function runSchedulerTick(): Promise<void> {
     if (dueDigest && state.lastAutoDigestDate !== todayStr) {
       const existingToday = listDigests(db, 1)[0];
       if (!existingToday || !existingToday.generatedAt.startsWith(todayStr)) {
+        try {
+          await batchEnrichItems(6);
+        } catch {
+          // Continue digest generation cleanly even if AI enrichment fails or lacks key
+        }
         const digest = await generateDailyDigest();
         await dispatchDigestNotification(digest, false);
       }

@@ -1,6 +1,6 @@
 import { XMLParser } from 'fast-xml-parser';
 import type { LlmProviderId } from './types';
-import { validateExternalFetchUrl } from './urlAndSanitize';
+import { canonicalizeUrl, validateExternalFetchUrl } from './urlAndSanitize';
 
 export interface LlmProviderPreset {
   id: LlmProviderId;
@@ -203,49 +203,123 @@ export function extractJsonFromLlmText<T = Record<string, unknown>>(rawText: str
   }
 }
 
+export const DEFAULT_CATEGORIES: string[] = [
+  'AI/大模型',
+  'IT/编程',
+  '财经/投资',
+  '网络安全',
+  '产品/设计',
+  '科技产业',
+  '国际/政策',
+  '其他',
+];
+
 export interface OpmlFeedEntry {
   title: string;
   xmlUrl: string;
+  canonicalXmlUrl: string;
   htmlUrl?: string;
   category: string;
 }
 
-export function parseOpmlFeeds(opmlXml: string): OpmlFeedEntry[] {
+export interface OpmlParseResult {
+  feeds: OpmlFeedEntry[];
+  totalOutlinesWithUrl: number;
+  internalDuplicates: number;
+  invalidCount: number;
+}
+
+function getCaseInsensitiveAttr(obj: Record<string, unknown>, candidates: string[]): string {
+  for (const key of candidates) {
+    const val = obj[`@_${key}`];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  const lowerEntries = Object.entries(obj).map(([k, v]) => [k.toLowerCase(), v] as const);
+  for (const key of candidates) {
+    const target = `@_${key.toLowerCase()}`;
+    const found = lowerEntries.find(([k]) => k === target);
+    if (found && typeof found[1] === 'string' && found[1].trim()) {
+      return found[1].trim();
+    }
+  }
+  return '';
+}
+
+export function normalizeFeedUrlForDedup(rawUrl: string): string {
+  const canonical = canonicalizeUrl(rawUrl);
+  if (!canonical) return rawUrl.trim().toLowerCase().replace(/\/+$/, '');
+  return canonical.toLowerCase();
+}
+
+export function parseOpmlFeedsDetailed(opmlXml: string): OpmlParseResult {
   const parser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     trimValues: true,
   });
   const doc = parser.parse(opmlXml) as Record<string, unknown>;
-  const opml = doc.opml as Record<string, unknown> | undefined;
-  const body = opml?.body as Record<string, unknown> | undefined;
-  if (!body) return [];
+  const opml = (doc.opml || doc.OPML) as Record<string, unknown> | undefined;
+  const body = (opml?.body || opml?.BODY) as Record<string, unknown> | undefined;
+  if (!body) {
+    return { feeds: [], totalOutlinesWithUrl: 0, internalDuplicates: 0, invalidCount: 0 };
+  }
 
-  const results: OpmlFeedEntry[] = [];
+  const feeds: OpmlFeedEntry[] = [];
+  const seenUrls = new Set<string>();
+  let totalOutlinesWithUrl = 0;
+  let internalDuplicates = 0;
+  let invalidCount = 0;
+
   const walk = (node: unknown, parentCategory: string) => {
     if (!node) return;
     const list = Array.isArray(node) ? node : [node];
     for (const entry of list) {
       if (typeof entry !== 'object' || entry === null) continue;
       const obj = entry as Record<string, unknown>;
-      const title = String(obj['@_title'] || obj['@_text'] || '').trim();
-      const xmlUrl = String(obj['@_xmlUrl'] || '').trim();
-      const htmlUrl = String(obj['@_htmlUrl'] || '').trim();
+      const title = getCaseInsensitiveAttr(obj, ['title', 'text']);
+      const xmlUrl = getCaseInsensitiveAttr(obj, ['xmlUrl', 'xmlurl', 'feedUrl', 'url']);
+      const htmlUrl = getCaseInsensitiveAttr(obj, ['htmlUrl', 'htmlurl']);
+      const attrCategory = getCaseInsensitiveAttr(obj, ['category']);
 
-      if (xmlUrl && validateExternalFetchUrl(xmlUrl).ok) {
-        results.push({
-          title: title || new URL(xmlUrl).hostname,
-          xmlUrl,
-          htmlUrl: htmlUrl || undefined,
-          category: parentCategory || 'IT/编程',
-        });
+      // In OPML, category attribute can be comma-separated (e.g. "Tech, AI")
+      const resolvedCategory =
+        attrCategory.split(',')[0]?.trim() || parentCategory || 'IT/编程';
+
+      if (xmlUrl) {
+        totalOutlinesWithUrl++;
+        const check = validateExternalFetchUrl(xmlUrl);
+        if (!check.ok) {
+          invalidCount++;
+        } else {
+          const dedupKey = normalizeFeedUrlForDedup(xmlUrl);
+          if (seenUrls.has(dedupKey)) {
+            internalDuplicates++;
+          } else {
+            seenUrls.add(dedupKey);
+            feeds.push({
+              title: title || check.url.hostname,
+              xmlUrl,
+              canonicalXmlUrl: dedupKey,
+              htmlUrl: htmlUrl || undefined,
+              category: resolvedCategory,
+            });
+          }
+        }
       }
-      if (obj.outline) {
-        walk(obj.outline, title || parentCategory);
+
+      const childOutlines = obj.outline || obj.OUTLINE;
+      if (childOutlines) {
+        const nextParent = !xmlUrl && title ? title : parentCategory;
+        walk(childOutlines, nextParent);
       }
     }
   };
 
-  walk(body.outline, 'IT/编程');
-  return results;
+  walk(body.outline || body.OUTLINE, '');
+  return { feeds, totalOutlinesWithUrl, internalDuplicates, invalidCount };
 }
+
+export function parseOpmlFeeds(opmlXml: string): OpmlFeedEntry[] {
+  return parseOpmlFeedsDetailed(opmlXml).feeds;
+}
+

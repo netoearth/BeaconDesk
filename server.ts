@@ -4,7 +4,11 @@ import http from 'node:http';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { parseOpmlFeeds, validateLlmBaseUrl } from './src/core/llmConfig';
+import {
+  normalizeFeedUrlForDedup,
+  parseOpmlFeedsDetailed,
+  validateLlmBaseUrl,
+} from './src/core/llmConfig';
 import { applyFeedbackToProfile, rerankWithDiversity, type FeedbackSignal } from './src/core/ranking';
 import { searchIntelItems } from './src/core/search';
 import type {
@@ -19,13 +23,18 @@ import type {
 import { validateExternalFetchUrl } from './src/core/urlAndSanitize';
 import {
   answerKnowledgeQuery,
+  autoOrganizeCategoriesAndTopics,
   enrichItemContent,
   generateEmbedding,
   testLlmConnection,
 } from './src/server/ai';
 import { previewConnectorFetch, validateSourceConfig } from './src/server/connectors';
 import {
+  addCategory,
+  bulkDeleteSources,
+  deleteCategory,
   getAppSettings,
+  getCategories,
   getConnectorCredentialsStatus,
   getDb,
   getInterestProfile,
@@ -41,6 +50,7 @@ import {
   listJobs,
   listSources,
   loadEmbeddingsMap,
+  renameCategory,
   resetToSeedData,
   saveConnectorSecrets,
   saveEmbedding,
@@ -55,6 +65,7 @@ import {
   recomputeAllItemScores,
   syncAllEnabledSources,
   syncSingleSource,
+  validateSourcesBatch,
 } from './src/server/pipeline';
 import {
   dispatchDigestNotification,
@@ -164,7 +175,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
@@ -447,6 +458,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       createdAt: new Date().toISOString(),
     };
 
+    if (category) {
+      addCategory(db, category);
+    }
     insertSource(db, source);
     res.status(201).json({ source });
   });
@@ -512,48 +526,155 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json(preview);
   });
 
-  app.post('/api/sources/import-opml', requireAuth, (req, res) => {
+  app.post('/api/sources/import-opml', requireAuth, async (req, res) => {
     const opmlXml = String(req.body?.opmlXml || '').trim();
+    const autoCategorize = Boolean(req.body?.autoCategorize);
     if (!opmlXml) {
       res.status(400).json({ error: '请提供有效的 OPML 文件内容' });
       return;
     }
-    const feeds = parseOpmlFeeds(opmlXml);
-    if (feeds.length === 0) {
-      res.status(400).json({ error: '未在 OPML 中解析到合法的公开订阅地址' });
+
+    const parsed = parseOpmlFeedsDetailed(opmlXml);
+    if (parsed.totalOutlinesWithUrl === 0 && parsed.feeds.length === 0) {
+      res.status(400).json({ error: '未在 OPML 中解析到任何订阅地址（请确认 XML 包含 xmlUrl 或 url 属性）' });
       return;
     }
-    const existing = listSources(db);
-    const existingUrls = new Set(
-      existing.map((s) => String(s.config?.url || '').trim().toLowerCase()).filter(Boolean)
-    );
-    let added = 0;
-    let skipped = 0;
-    for (const f of feeds.slice(0, 60)) {
-      if (existingUrls.has(f.xmlUrl.toLowerCase())) {
-        skipped++;
-        continue;
-      }
-      insertSource(db, {
-        id: `src-${crypto.randomUUID().slice(0, 8)}`,
-        type: 'rss',
-        name: f.title.slice(0, 80),
-        category: f.category,
-        config: { url: f.xmlUrl },
-        enabled: true,
-        schedule: '*/15 * * * *',
-        priority: 3,
-        qualityRating: 0.8,
-        cursor: null,
-        lastSyncAt: null,
-        lastError: null,
-        consecutiveFailures: 0,
-        createdAt: new Date().toISOString(),
+    if (parsed.feeds.length === 0) {
+      res.status(400).json({
+        error: `解析到 ${parsed.totalOutlinesWithUrl} 个条目，但均为无效或受限内网地址（已过滤 ${parsed.invalidCount} 个）`,
       });
-      existingUrls.add(f.xmlUrl.toLowerCase());
-      added++;
+      return;
     }
-    res.json({ added, skipped, totalParsed: feeds.length });
+
+    const existing = listSources(db);
+    const existingUrls = new Set<string>();
+    for (const s of existing) {
+      const rawUrl =
+        s.type === 'youtube' && s.config.channel_id
+          ? `https://www.youtube.com/feeds/videos.xml?channel_id=${String(s.config.channel_id)}`
+          : String(s.config?.url || '');
+      if (rawUrl) existingUrls.add(normalizeFeedUrlForDedup(rawUrl));
+    }
+
+    const existingCats = new Set(getCategories(db));
+    const newCategoriesCreated: string[] = [];
+    const addedIds: string[] = [];
+    let added = 0;
+    let existingDuplicates = 0;
+    const nowIso = new Date().toISOString();
+
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const f of parsed.feeds) {
+        if (existingUrls.has(f.canonicalXmlUrl)) {
+          existingDuplicates++;
+          continue;
+        }
+        const category = f.category.trim() || 'IT/编程';
+        if (!existingCats.has(category)) {
+          const catRes = addCategory(db, category);
+          if (catRes.created) newCategoriesCreated.push(catRes.name);
+          existingCats.add(catRes.name);
+        }
+        const newId = `src-${crypto.randomUUID().slice(0, 8)}`;
+        insertSource(db, {
+          id: newId,
+          type: 'rss',
+          name: f.title.slice(0, 80),
+          category,
+          config: { url: f.xmlUrl, ...(f.htmlUrl ? { htmlUrl: f.htmlUrl } : {}) },
+          enabled: true,
+          schedule: '*/15 * * * *',
+          priority: 3,
+          qualityRating: 0.8,
+          cursor: null,
+          lastSyncAt: null,
+          lastError: null,
+          consecutiveFailures: 0,
+          createdAt: nowIso,
+        });
+        existingUrls.add(f.canonicalXmlUrl);
+        addedIds.push(newId);
+        added++;
+      }
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      res.status(500).json({ error: err instanceof Error ? err.message : 'OPML 写入数据库失败' });
+      return;
+    }
+
+    let aiOrganizeResult = null;
+    if (autoCategorize && addedIds.length > 0) {
+      try {
+        aiOrganizeResult = await autoOrganizeCategoriesAndTopics({
+          sourceIds: addedIds,
+          allowNewCategories: true,
+          autoUpdateTopics: true,
+        });
+      } catch {
+        // Ignore non-fatal auto-categorize errors
+      }
+    }
+
+    const skipped = existingDuplicates + parsed.internalDuplicates;
+    res.json({
+      added,
+      skipped,
+      existingDuplicates,
+      internalDuplicates: parsed.internalDuplicates,
+      invalidCount: parsed.invalidCount,
+      totalOutlinesWithUrl: parsed.totalOutlinesWithUrl,
+      totalParsed: parsed.totalOutlinesWithUrl || parsed.feeds.length,
+      uniqueValidCount: parsed.feeds.length,
+      newCategoriesCreated,
+      aiOrganizeResult,
+    });
+  });
+
+  app.post('/api/sources/validate-batch', requireAuth, async (req, res) => {
+    const body = (req.body || {}) as {
+      sourceIds?: string[];
+      probeNetwork?: boolean;
+      limit?: number;
+    };
+    const result = await validateSourcesBatch({
+      sourceIds: Array.isArray(body.sourceIds) ? body.sourceIds : undefined,
+      probeNetwork: body.probeNetwork,
+      limit: typeof body.limit === 'number' ? body.limit : 80,
+    });
+    res.json(result);
+  });
+
+  app.post('/api/sources/batch-delete', requireAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      ids?: string[];
+      mode?: 'selected' | 'failing' | 'invalid';
+    };
+    const allSources = listSources(db);
+    let targetIds: string[] = [];
+
+    if (body.mode === 'failing') {
+      targetIds = allSources
+        .filter((s) => s.consecutiveFailures > 0 || Boolean(s.lastError))
+        .map((s) => s.id);
+    } else if (body.mode === 'invalid') {
+      targetIds = allSources
+        .filter((s) => {
+          if (s.consecutiveFailures > 0 || Boolean(s.lastError)) return true;
+          if (s.type === 'rss' || s.type === 'news_site') {
+            return !validateExternalFetchUrl(String(s.config?.url || '')).ok;
+          }
+          return false;
+        })
+        .map((s) => s.id);
+    } else if (Array.isArray(body.ids)) {
+      targetIds = body.ids.map((id) => String(id));
+    }
+
+    const deletedCount = bulkDeleteSources(db, targetIds);
+    const remainingCount = listSources(db).length;
+    res.json({ ok: true, deletedCount, remainingCount });
   });
 
   app.get('/api/sources/export-opml', requireAuth, (_req, res) => {
@@ -601,16 +722,82 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ credentialsStatus });
   });
 
-  // Categories
+  // Categories CRUD & AI Auto-Organization
   app.get('/api/categories', requireAuth, (_req, res) => {
+    const catList = getCategories(db);
     const items = listAllItems(db).filter((i) => !i.hidden);
-    const counts: Record<string, { total: number; unread: number }> = {};
+    const sources = listSources(db);
+    const counts: Record<string, { total: number; unread: number; sourceCount: number }> = {};
+    for (const c of catList) {
+      counts[c] = { total: 0, unread: 0, sourceCount: 0 };
+    }
     for (const it of items) {
-      if (!counts[it.primaryCategory]) counts[it.primaryCategory] = { total: 0, unread: 0 };
+      if (!counts[it.primaryCategory]) {
+        counts[it.primaryCategory] = { total: 0, unread: 0, sourceCount: 0 };
+      }
       counts[it.primaryCategory].total++;
       if (!it.read) counts[it.primaryCategory].unread++;
     }
-    res.json({ categories: counts });
+    for (const s of sources) {
+      if (!counts[s.category]) {
+        counts[s.category] = { total: 0, unread: 0, sourceCount: 0 };
+      }
+      counts[s.category].sourceCount++;
+    }
+    res.json({ categories: counts, list: catList });
+  });
+
+  app.post('/api/categories', requireAuth, (req, res) => {
+    try {
+      const name = String(req.body?.name || '');
+      const result = addCategory(db, name);
+      res.status(result.created ? 201 : 200).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '新增类别失败' });
+    }
+  });
+
+  app.patch('/api/categories', requireAuth, (req, res) => {
+    try {
+      const oldName = String(req.body?.oldName || '');
+      const newName = String(req.body?.newName || '');
+      const categories = renameCategory(db, oldName, newName);
+      res.json({ categories });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '修改类别失败' });
+    }
+  });
+
+  app.post('/api/categories/delete', requireAuth, (req, res) => {
+    try {
+      const name = String(req.body?.name || '');
+      const fallbackCategory = String(req.body?.fallbackCategory || '其他');
+      const categories = deleteCategory(db, name, fallbackCategory);
+      res.json({ categories });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '删除类别失败' });
+    }
+  });
+
+  app.post('/api/categories/auto-organize', requireAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        sourceIds?: string[];
+        allowNewCategories?: boolean;
+        autoUpdateTopics?: boolean;
+      };
+      const result = await autoOrganizeCategoriesAndTopics(body);
+      if (result.itemsUpdated > 0 || result.newTopicsAdded.length > 0) {
+        recomputeAllItemScores();
+      }
+      res.json({
+        result,
+        categories: getCategories(db),
+        interestProfile: getInterestProfile(db),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'AI 自动整理失败' });
+    }
   });
 
   // Digests
@@ -623,7 +810,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ digest: digests[0] ?? null });
   });
 
-  app.post('/api/digests/generate', requireAuth, async (_req, res) => {
+  app.post('/api/digests/generate', requireAuth, async (req, res) => {
+    if (req.body?.enrichFirst) {
+      try {
+        await batchEnrichItems(6);
+      } catch {
+        // Proceed cleanly to digest synthesis
+      }
+    }
     const digest = await generateDailyDigest();
     res.json({ digest });
   });

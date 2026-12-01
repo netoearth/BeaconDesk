@@ -16,7 +16,7 @@ import type {
   NotificationConfig,
   RankingWeights,
 } from '../core/types';
-import { LLM_PROVIDER_PRESETS, maskSecret } from '../core/llmConfig';
+import { DEFAULT_CATEGORIES, LLM_PROVIDER_PRESETS, maskSecret } from '../core/llmConfig';
 import { decryptSecret, encryptSecret } from './cryptoVault';
 import {
   createSeedDigest,
@@ -194,6 +194,7 @@ function seedIfEmpty(db: DatabaseSync): void {
   setSetting(db, 'interest_profile', DEFAULT_INTEREST_PROFILE);
   setSetting(db, 'ranking_weights', DEFAULT_RANKING_WEIGHTS);
   setSetting(db, 'app_settings', DEFAULT_APP_SETTINGS);
+  setSetting(db, 'categories', DEFAULT_CATEGORIES);
 }
 
 export function resetToSeedData(): void {
@@ -211,6 +212,7 @@ export function resetToSeedData(): void {
   for (const job of createSeedJobs()) insertJob(db, job);
   setSetting(db, 'interest_profile', DEFAULT_INTEREST_PROFILE);
   setSetting(db, 'ranking_weights', DEFAULT_RANKING_WEIGHTS);
+  setSetting(db, 'categories', DEFAULT_CATEGORIES);
 }
 
 export function insertSource(db: DatabaseSync, s: IntelSource): void {
@@ -278,6 +280,160 @@ export function listSources(db: DatabaseSync): IntelSource[] {
 
 export function getSourceById(db: DatabaseSync, id: string): IntelSource | null {
   return listSources(db).find((s) => s.id === id) ?? null;
+}
+
+export function bulkDeleteSources(db: DatabaseSync, ids: string[]): number {
+  const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return 0;
+  let deleted = 0;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const stmt = db.prepare('DELETE FROM sources WHERE id = ?');
+    for (const id of uniqueIds) {
+      const info = stmt.run(id);
+      deleted += Number(info.changes || 0);
+    }
+    db.exec('COMMIT;');
+    return deleted;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function getCategories(db: DatabaseSync): string[] {
+  const stored = getSetting<string[] | null>(db, 'categories', null);
+  const base = Array.isArray(stored) && stored.length > 0 ? stored : [...DEFAULT_CATEGORIES];
+  const set = new Set<string>(base.map((c) => String(c).trim()).filter(Boolean));
+
+  // Ensure categories referenced in sources/items are visible
+  const sourceCats = db.prepare('SELECT DISTINCT category FROM sources').all() as Array<{ category: string }>;
+  for (const r of sourceCats) {
+    if (r.category && r.category.trim()) set.add(r.category.trim());
+  }
+  const itemCats = db.prepare('SELECT DISTINCT primary_category FROM items').all() as Array<{
+    primary_category: string;
+  }>;
+  for (const r of itemCats) {
+    if (r.primary_category && r.primary_category.trim()) set.add(r.primary_category.trim());
+  }
+  set.add('其他');
+  return [...set];
+}
+
+export function saveCategories(db: DatabaseSync, categories: string[]): string[] {
+  const cleaned = [...new Set(categories.map((c) => c.trim()).filter(Boolean))];
+  if (!cleaned.includes('其他')) cleaned.push('其他');
+  setSetting(db, 'categories', cleaned);
+  return cleaned;
+}
+
+export function addCategory(db: DatabaseSync, rawName: string): { categories: string[]; created: boolean; name: string } {
+  const name = rawName.trim().slice(0, 32);
+  if (!name) {
+    throw new Error('类别名称不能为空');
+  }
+  const current = getCategories(db);
+  if (current.includes(name)) {
+    return { categories: current, created: false, name };
+  }
+  const idxOther = current.indexOf('其他');
+  const next =
+    idxOther >= 0
+      ? [...current.slice(0, idxOther), name, ...current.slice(idxOther)]
+      : [...current, name];
+  const saved = saveCategories(db, next);
+  return { categories: saved, created: true, name };
+}
+
+export function renameCategory(db: DatabaseSync, rawOldName: string, rawNewName: string): string[] {
+  const oldName = rawOldName.trim();
+  const newName = rawNewName.trim().slice(0, 32);
+  if (!oldName || !newName) {
+    throw new Error('原类别名与新类别名均不能为空');
+  }
+  if (oldName === '其他') {
+    throw new Error('默认兜底类别「其他」不可重命名');
+  }
+  if (oldName === newName) return getCategories(db);
+
+  const current = getCategories(db);
+  if (!current.includes(oldName)) {
+    throw new Error(`类别「${oldName}」不存在`);
+  }
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare('UPDATE sources SET category = ? WHERE category = ?').run(newName, oldName);
+    db.prepare('UPDATE items SET primary_category = ? WHERE primary_category = ?').run(newName, oldName);
+    const rows = db.prepare('SELECT id, categories FROM items WHERE categories LIKE ?').all(`%${oldName}%`) as Array<{
+      id: string;
+      categories: string;
+    }>;
+    const upd = db.prepare('UPDATE items SET categories = ? WHERE id = ?');
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.categories) as Array<{ name: string; confidence: number }>;
+        if (Array.isArray(parsed)) {
+          const updated = parsed.map((c) => (c.name === oldName ? { ...c, name: newName } : c));
+          upd.run(JSON.stringify(updated), r.id);
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+    const nextList = current.map((c) => (c === oldName ? newName : c));
+    const saved = saveCategories(db, nextList);
+    db.exec('COMMIT;');
+    return saved;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function deleteCategory(db: DatabaseSync, rawName: string, fallback = '其他'): string[] {
+  const name = rawName.trim();
+  const targetFallback = fallback.trim() || '其他';
+  if (!name) throw new Error('请指定要删除的类别名称');
+  if (name === '其他') throw new Error('默认兜底类别「其他」不可删除');
+  if (name === targetFallback) throw new Error('迁移目标类别不能与待删除类别相同');
+
+  const current = getCategories(db);
+  if (!current.includes(name)) {
+    throw new Error(`类别「${name}」不存在`);
+  }
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare('UPDATE sources SET category = ? WHERE category = ?').run(targetFallback, name);
+    db.prepare('UPDATE items SET primary_category = ? WHERE primary_category = ?').run(targetFallback, name);
+    const rows = db.prepare('SELECT id, categories FROM items WHERE categories LIKE ?').all(`%${name}%`) as Array<{
+      id: string;
+      categories: string;
+    }>;
+    const upd = db.prepare('UPDATE items SET categories = ? WHERE id = ?');
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.categories) as Array<{ name: string; confidence: number }>;
+        if (Array.isArray(parsed)) {
+          const filtered = parsed.filter((c) => c.name !== name);
+          const finalCats = filtered.length > 0 ? filtered : [{ name: targetFallback, confidence: 0.7 }];
+          upd.run(JSON.stringify(finalCats), r.id);
+        }
+      } catch {
+        // ignore malformed
+      }
+    }
+    const nextList = current.filter((c) => c !== name);
+    if (!nextList.includes(targetFallback)) nextList.push(targetFallback);
+    const saved = saveCategories(db, nextList);
+    db.exec('COMMIT;');
+    return saved;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
 }
 
 export function insertItem(db: DatabaseSync, it: IntelItem): void {
