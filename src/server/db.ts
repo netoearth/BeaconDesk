@@ -14,8 +14,11 @@ import type {
   LlmConfigPublic,
   LlmProviderId,
   NotificationConfig,
+  ProxyConfigPublic,
+  ProxyProtocol,
   RankingWeights,
 } from '../core/types';
+import { formatProxyDisplayUrl, parseProxyUrl } from '../core/urlAndSanitize';
 import { DEFAULT_CATEGORIES, LLM_PROVIDER_PRESETS, maskSecret } from '../core/llmConfig';
 import { decryptSecret, encryptSecret } from './cryptoVault';
 import {
@@ -739,7 +742,10 @@ export function getRankingWeights(db: DatabaseSync): RankingWeights {
 }
 
 export function getAppSettings(db: DatabaseSync): AppSettings {
-  return { ...DEFAULT_APP_SETTINGS, ...getSetting<Partial<AppSettings>>(db, 'app_settings', {}) };
+  const merged = { ...DEFAULT_APP_SETTINGS, ...getSetting<Partial<AppSettings>>(db, 'app_settings', {}) };
+  const rawConc = Number(merged.syncConcurrency);
+  merged.syncConcurrency = Number.isFinite(rawConc) ? Math.max(1, Math.min(20, Math.round(rawConc))) : 6;
+  return merged;
 }
 
 export interface StoredLlmConfig {
@@ -978,5 +984,176 @@ export function saveNotificationConfig(
   };
   setSetting(db, 'notification_config', next);
   return getPublicNotificationConfig(db);
+}
+
+export interface StoredProxyConfig {
+  enabled: boolean;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username: string;
+  encryptedPassword: string;
+  applyToSources: boolean;
+  applyToLlm: boolean;
+  bypassHosts: string;
+}
+
+export function getStoredProxyConfig(db: DatabaseSync): StoredProxyConfig {
+  const saved = getSetting<Partial<StoredProxyConfig> | null>(db, 'proxy_config', null);
+  if (saved) {
+    const protocol: ProxyProtocol =
+      saved.protocol === 'https' || saved.protocol === 'socks5' || saved.protocol === 'socks4'
+        ? saved.protocol
+        : 'http';
+    const host = String(saved.host || '').trim();
+    const port = Number(saved.port) || 7890;
+    return {
+      enabled: Boolean(saved.enabled),
+      protocol,
+      host,
+      port: Math.max(1, Math.min(65535, port)),
+      username: String(saved.username || '').trim(),
+      encryptedPassword: String(saved.encryptedPassword || ''),
+      applyToSources: saved.applyToSources !== false,
+      applyToLlm: Boolean(saved.applyToLlm),
+      bypassHosts:
+        typeof saved.bypassHosts === 'string' ? saved.bypassHosts : 'localhost,127.0.0.1,.local',
+    };
+  }
+
+  // Check standard env proxy fallback if nothing saved in DB yet
+  const envProxy =
+    process.env.HTTPS_PROXY?.trim() ||
+    process.env.https_proxy?.trim() ||
+    process.env.HTTP_PROXY?.trim() ||
+    process.env.http_proxy?.trim() ||
+    process.env.ALL_PROXY?.trim() ||
+    process.env.all_proxy?.trim() ||
+    '';
+
+  if (envProxy) {
+    const parsed = parseProxyUrl(envProxy);
+    if (parsed.ok) {
+      return {
+        enabled: true,
+        protocol: parsed.value.protocol,
+        host: parsed.value.host,
+        port: parsed.value.port,
+        username: parsed.value.username,
+        encryptedPassword: parsed.value.password ? encryptSecret(parsed.value.password) : '',
+        applyToSources: true,
+        applyToLlm: false,
+        bypassHosts: process.env.NO_PROXY?.trim() || 'localhost,127.0.0.1,.local',
+      };
+    }
+  }
+
+  return {
+    enabled: false,
+    protocol: 'http',
+    host: '127.0.0.1',
+    port: 7890,
+    username: '',
+    encryptedPassword: '',
+    applyToSources: true,
+    applyToLlm: false,
+    bypassHosts: 'localhost,127.0.0.1,.local',
+  };
+}
+
+export function getDecryptedProxyCredentials(db: DatabaseSync): {
+  config: StoredProxyConfig;
+  password: string;
+} {
+  const config = getStoredProxyConfig(db);
+  const password = config.encryptedPassword ? decryptSecret(config.encryptedPassword) : '';
+  return { config, password };
+}
+
+export function getPublicProxyConfig(db: DatabaseSync): ProxyConfigPublic {
+  const cfg = getStoredProxyConfig(db);
+  return {
+    enabled: cfg.enabled,
+    protocol: cfg.protocol,
+    host: cfg.host,
+    port: cfg.port,
+    username: cfg.username,
+    hasPassword: Boolean(cfg.encryptedPassword),
+    displayUrl: formatProxyDisplayUrl(cfg.protocol, cfg.host, cfg.port),
+    applyToSources: cfg.applyToSources,
+    applyToLlm: cfg.applyToLlm,
+    bypassHosts: cfg.bypassHosts,
+  };
+}
+
+export function saveProxyConfig(
+  db: DatabaseSync,
+  patch: Partial<{
+    enabled: boolean;
+    url: string;
+    protocol: ProxyProtocol;
+    host: string;
+    port: number;
+    username: string;
+    password: string;
+    clearPassword: boolean;
+    applyToSources: boolean;
+    applyToLlm: boolean;
+    bypassHosts: string;
+  }>
+): ProxyConfigPublic {
+  const current = getStoredProxyConfig(db);
+  let protocol = patch.protocol ?? current.protocol;
+  let host = patch.host !== undefined ? patch.host.trim() : current.host;
+  let port = patch.port !== undefined ? Number(patch.port) : current.port;
+  let username = patch.username !== undefined ? patch.username.trim() : current.username;
+  let encryptedPassword = current.encryptedPassword;
+
+  if (typeof patch.url === 'string' && patch.url.trim()) {
+    const parsed = parseProxyUrl(patch.url);
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    protocol = parsed.value.protocol;
+    host = parsed.value.host;
+    port = parsed.value.port;
+    if (parsed.value.username && patch.username === undefined) {
+      username = parsed.value.username;
+    }
+    if (parsed.value.password && patch.password === undefined) {
+      encryptedPassword = encryptSecret(parsed.value.password);
+    }
+  }
+
+  if (patch.clearPassword) {
+    encryptedPassword = '';
+  } else if (typeof patch.password === 'string' && patch.password.trim()) {
+    encryptedPassword = encryptSecret(patch.password.trim());
+  }
+
+  const nextEnabled = patch.enabled ?? current.enabled;
+  if (nextEnabled) {
+    if (!host) {
+      throw new Error('启用代理时请填写代理服务器主机地址（例如 127.0.0.1）');
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('代理端口必须为 1–65535 之间的整数');
+    }
+  }
+
+  const next: StoredProxyConfig = {
+    enabled: nextEnabled,
+    protocol,
+    host,
+    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 7890,
+    username,
+    encryptedPassword,
+    applyToSources: patch.applyToSources ?? current.applyToSources,
+    applyToLlm: patch.applyToLlm ?? current.applyToLlm,
+    bypassHosts: patch.bypassHosts !== undefined ? patch.bypassHosts.trim() : current.bypassHosts,
+  };
+
+  setSetting(db, 'proxy_config', next);
+  return getPublicProxyConfig(db);
 }
 

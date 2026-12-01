@@ -64,6 +64,21 @@ export interface ConnectorCredentialsStatus {
   hasEmailPassword: boolean;
 }
 
+export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks4';
+
+export interface ProxyConfigPublic {
+  enabled: boolean;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  displayUrl: string;
+  applyToSources: boolean;
+  applyToLlm: boolean;
+  bypassHosts: string;
+}
+
 export interface CategoryScore {
   name: string;
   confidence: number;
@@ -166,6 +181,7 @@ export interface AppSettings {
   onboardingCompleted: boolean;
   passwordEnabled: boolean;
   autoSyncEnabled: boolean;
+  syncConcurrency: number;
 }
 
 export interface DigestItemRef {
@@ -252,4 +268,37 @@ export interface UsageStats {
   llmCostMonthUsd: number;
   monthlyBudgetUsd: number;
   categoryCounts: Record<string, number>;
+}
+
+export type SyncRunStatus = 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
+
+export interface SyncProgressEvent {
+  sourceId: string;
+  sourceName: string;
+  status: 'success' | 'failed' | 'cancelled';
+  itemsFetched: number;
+  itemsNew: number;
+  itemsDeduped: number;
+  durationMs: number;
+  error: string | null;
+}
+
+export interface SyncProgressSnapshot {
+  runId: string;
+  status: SyncRunStatus;
+  startedAt: string | null;
+  finishedAt: string | null;
+  concurrency: number;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  itemsFetched: number;
+  itemsNew: number;
+  itemsDeduped: number;
+  activeSources: Array<{ id: string; name: string }>;
+  recentEvents: SyncProgressEvent[];
+  elapsedMs: number;
+  proxyActive: boolean;
 }

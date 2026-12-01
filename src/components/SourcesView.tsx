@@ -9,11 +9,18 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type { AutoOrganizeResult, ConnectorCredentialsStatus, IntelSource, SourceType } from '../core/types';
+import type {
+  AutoOrganizeResult,
+  ConnectorCredentialsStatus,
+  IntelSource,
+  SourceType,
+  SyncProgressSnapshot,
+} from '../core/types';
 import type { SyncReport } from '../server/pipeline';
 import { apiRequest } from '../utils/api';
 import { formatRelativeTime, formatSourceTypeLabel } from '../utils/format';
@@ -22,6 +29,11 @@ interface SourcesViewProps {
   sources: IntelSource[];
   categories: string[];
   credentialsStatus: ConnectorCredentialsStatus | null;
+  syncingAll: boolean;
+  syncProgress: SyncProgressSnapshot | null;
+  cancellingSync: boolean;
+  onSyncAll: () => Promise<void>;
+  onCancelSync: () => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
@@ -45,10 +57,14 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   sources,
   categories,
   credentialsStatus,
+  syncingAll,
+  syncProgress,
+  cancellingSync,
+  onSyncAll,
+  onCancelSync,
   onRefresh,
 }) => {
   const [syncingId, setSyncingId] = useState<string | null>(null);
-  const [syncingAll, setSyncingAll] = useState(false);
   const [validatingBatch, setValidatingBatch] = useState(false);
   const [deletingBatch, setDeletingBatch] = useState(false);
   const [lastReportMsg, setLastReportMsg] = useState<string | null>(null);
@@ -220,26 +236,8 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   };
 
   const handleSyncAll = async () => {
-    setSyncingAll(true);
     setLastReportMsg(null);
-    try {
-      const res = await apiRequest<{ reports: SyncReport[] }>('/api/sources/sync-all', {
-        method: 'POST',
-      });
-      const totalNew = res.reports.reduce((a, b) => a + b.itemsNew, 0);
-      const totalDeduped = res.reports.reduce((a, b) => a + b.itemsDeduped, 0);
-      const failedCount = res.reports.filter((r) => r.status === 'failed').length;
-      setLastReportMsg(
-        `批量同步完成：共检查 ${res.reports.length} 个启用源，新增 ${totalNew} 条，去重合并 ${totalDeduped} 条${
-          failedCount > 0 ? `，${failedCount} 个源异常（已隔离）` : ''
-        }`
-      );
-      await onRefresh();
-    } catch (err) {
-      setLastReportMsg(err instanceof Error ? err.message : '批量同步失败');
-    } finally {
-      setSyncingAll(false);
-    }
+    await onSyncAll();
   };
 
   const handleToggleEnabled = async (source: IntelSource) => {
@@ -578,19 +576,28 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             <Download className="h-3.5 w-3.5" aria-hidden="true" /> 导出 OPML
           </a>
 
-          <button
-            type="button"
-            onClick={handleSyncAll}
-            disabled={syncingAll}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap"
-          >
-            {syncingAll ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
+          {syncingAll ? (
+            <button
+              type="button"
+              onClick={() => void onCancelSync()}
+              disabled={cancellingSync}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+              {cancellingSync
+                ? '中断中...'
+                : `中断同步 (${syncProgress?.completed ?? 0}/${syncProgress?.total ?? 0})`}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleSyncAll}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 whitespace-nowrap"
+            >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            同步全部
-          </button>
+              同步全部
+            </button>
+          )}
 
           <button
             type="button"

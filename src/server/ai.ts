@@ -29,6 +29,7 @@ import {
   recordLlmUsage,
   setSetting,
 } from './db';
+import { fetchWithOptionalDispatcher } from './proxy';
 
 const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
 const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
@@ -84,6 +85,7 @@ async function callOpenAiCompatibleChat(params: {
   temperature: number;
   expectJson?: boolean;
   provider: LlmProviderId;
+  signal?: AbortSignal;
 }): Promise<{ text: string; totalTokens: number }> {
   const check = validateLlmBaseUrl(params.provider, params.baseUrl);
   if (!check.ok) {
@@ -98,6 +100,9 @@ async function callOpenAiCompatibleChat(params: {
   const endpoint = `${check.baseUrl}/chat/completions`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 45_000);
+  const combinedSignal = params.signal
+    ? AbortSignal.any([controller.signal, params.signal])
+    : controller.signal;
 
   try {
     const body: Record<string, unknown> = {
@@ -126,12 +131,16 @@ async function callOpenAiCompatibleChat(params: {
       headers.Authorization = `Bearer ${params.apiKey}`;
     }
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    const res = await fetchWithOptionalDispatcher(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: combinedSignal,
+      },
+      'llm'
+    );
 
     const rawBody = await res.text();
     if (!res.ok) {
@@ -207,7 +216,7 @@ export async function enrichItemContent(
     sourceCategory: string;
   },
   profile: InterestProfile,
-  options?: { strict?: boolean; fast?: boolean }
+  options?: { strict?: boolean; fast?: boolean; signal?: AbortSignal }
 ): Promise<EnrichmentResult> {
   const db = getDb();
   const settings = getAppSettings(db);
@@ -310,6 +319,7 @@ ${safeContent}
       userPrompt,
       temperature: runtime.temperature,
       expectJson: true,
+      signal: options?.signal,
     });
     const costUsd = runtime.provider === 'ollama' ? 0 : (totalTokens / 1_000_000) * 0.25;
     recordLlmUsage(db, `${runtime.provider}:${targetModel}`, totalTokens, costUsd);
@@ -395,14 +405,18 @@ export async function generateEmbedding(text: string): Promise<{ vector: number[
       if (check.ok) {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (runtime.apiKey) headers.Authorization = `Bearer ${runtime.apiKey}`;
-        const res = await fetch(`${check.baseUrl}/embeddings`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model: runtime.embeddingModel,
-            input: text.slice(0, 2000),
-          }),
-        });
+        const res = await fetchWithOptionalDispatcher(
+          `${check.baseUrl}/embeddings`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: runtime.embeddingModel,
+              input: text.slice(0, 2000),
+            }),
+          },
+          'llm'
+        );
         if (res.ok) {
           const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
           const vec = data.data?.[0]?.embedding;

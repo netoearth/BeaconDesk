@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Square,
   Sun,
 } from 'lucide-react';
 import type { FeedbackSignal } from './core/ranking';
@@ -27,7 +28,9 @@ import type {
   JobRecord,
   LlmConfigPublic,
   NotificationConfig,
+  ProxyConfigPublic,
   RankingWeights,
+  SyncProgressSnapshot,
   UsageStats,
 } from './core/types';
 import type { SchedulerStatus } from './server/scheduler';
@@ -42,6 +45,7 @@ import { SearchAndQAView } from './components/SearchAndQAView';
 import { SettingsView } from './components/SettingsView';
 import { StatusView } from './components/StatusView';
 import { SourcesView } from './components/SourcesView';
+import { SyncProgressBanner } from './components/SyncProgressBanner';
 import { apiRequest, setInMemoryAuthToken } from './utils/api';
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -90,6 +94,7 @@ export default function App() {
   const [rankingWeights, setRankingWeights] = useState<RankingWeights | null>(null);
   const [llmConfig, setLlmConfig] = useState<LlmConfigPublic | null>(null);
   const [notificationConfig, setNotificationConfig] = useState<NotificationConfig | null>(null);
+  const [proxyConfig, setProxyConfig] = useState<ProxyConfigPublic | null>(null);
   const [credentialsStatus, setCredentialsStatus] = useState<ConnectorCredentialsStatus | null>(null);
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
   const [managedCategories, setManagedCategories] = useState<string[]>(DEFAULT_CATEGORIES);
@@ -98,9 +103,13 @@ export default function App() {
   const [loadingItems, setLoadingItems] = useState(true);
   const [itemsError, setItemsError] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
+  const [cancellingSync, setCancellingSync] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<SyncProgressSnapshot | null>(null);
+  const [syncBannerVisible, setSyncBannerVisible] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const gPressedAt = useRef<number>(0);
+  const lastLiveRefreshAt = useRef<number>(0);
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -153,6 +162,7 @@ export default function App() {
           rankingWeights: RankingWeights;
           llmConfig: LlmConfigPublic;
           notificationConfig: NotificationConfig;
+          proxyConfig: ProxyConfigPublic;
           credentialsStatus: ConnectorCredentialsStatus;
           scheduler: SchedulerStatus;
         }>('/api/settings'),
@@ -171,6 +181,7 @@ export default function App() {
       setRankingWeights(setRes.rankingWeights);
       setLlmConfig(setRes.llmConfig);
       setNotificationConfig(setRes.notificationConfig);
+      setProxyConfig(setRes.proxyConfig);
       setCredentialsStatus(setRes.credentialsStatus);
       setSchedulerStatus(setRes.scheduler);
     } catch {
@@ -182,7 +193,7 @@ export default function App() {
     await Promise.all([loadInboxItems(), loadWorkspaceMeta()]);
   }, [loadInboxItems, loadWorkspaceMeta]);
 
-  // Initial auth & data load
+  // Initial auth & data load + resume any active sync run status
   useEffect(() => {
     apiRequest<{ passwordEnabled: boolean; authenticated: boolean }>('/api/auth/status')
       .then((res) => {
@@ -190,6 +201,15 @@ export default function App() {
         setAuthChecked(true);
         if (res.authenticated) {
           refreshAll();
+          apiRequest<{ progress: SyncProgressSnapshot }>('/api/sources/sync-all/status')
+            .then((st) => {
+              if (st.progress?.status === 'running') {
+                setSyncProgress(st.progress);
+                setSyncBannerVisible(true);
+                setSyncingAll(true);
+              }
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {
@@ -273,21 +293,102 @@ export default function App() {
     [handleItemUpdated, showToast]
   );
 
+  // Live polling while concurrent sync is running
+  useEffect(() => {
+    if (!syncingAll) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await apiRequest<{ progress: SyncProgressSnapshot }>('/api/sources/sync-all/status');
+        if (!active || !res.progress) return;
+        setSyncProgress(res.progress);
+
+        const now = Date.now();
+        if (res.progress.status === 'running') {
+          if (now - lastLiveRefreshAt.current > 1800 && res.progress.itemsNew > 0) {
+            lastLiveRefreshAt.current = now;
+            void refreshAll();
+          }
+          return;
+        }
+
+        setSyncingAll(false);
+        setCancellingSync(false);
+        await refreshAll();
+        if (res.progress.status === 'cancelled') {
+          showToast(
+            `已中断同步（已完成 ${res.progress.completed}/${res.progress.total} 个源，新增 ${res.progress.itemsNew} 条）`
+          );
+        } else {
+          showToast(
+            `并发同步完成：新增 ${res.progress.itemsNew} 条，去重合并 ${res.progress.itemsDeduped} 条${
+              res.progress.failed > 0 ? `，${res.progress.failed} 个源异常` : ''
+            }`
+          );
+        }
+      } catch {
+        // Retry next tick
+      }
+    };
+
+    const timer = setInterval(() => {
+      void poll();
+    }, 300);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [syncingAll, refreshAll, showToast]);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0 });
+  }, [section]);
+
   const handleSyncAll = useCallback(async () => {
     setSyncingAll(true);
+    setCancellingSync(false);
+    setSyncBannerVisible(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    lastLiveRefreshAt.current = Date.now();
     try {
-      const res = await apiRequest<{ reports: Array<{ itemsNew: number; itemsDeduped: number; status: string }> }>(
+      const res = await apiRequest<{ started: boolean; progress: SyncProgressSnapshot }>(
         '/api/sources/sync-all',
+        {
+          method: 'POST',
+          body: JSON.stringify({ async: true }),
+        }
+      );
+      setSyncProgress(res.progress);
+      if (res.progress.status !== 'running') {
+        setSyncingAll(false);
+        await refreshAll();
+        showToast(
+          res.progress.total === 0
+            ? '当前没有启用的订阅源'
+            : `并发同步完成：新增 ${res.progress.itemsNew} 条，去重合并 ${res.progress.itemsDeduped} 条`
+        );
+      }
+    } catch (err) {
+      setSyncingAll(false);
+      showToast(err instanceof Error ? err.message : '启动并发同步失败');
+    }
+  }, [refreshAll, showToast]);
+
+  const handleCancelSync = useCallback(async () => {
+    setCancellingSync(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; progress: SyncProgressSnapshot }>(
+        '/api/sources/sync-all/cancel',
         { method: 'POST' }
       );
-      const added = res.reports.reduce((a, b) => a + b.itemsNew, 0);
-      const deduped = res.reports.reduce((a, b) => a + b.itemsDeduped, 0);
-      showToast(`同步完成：新增 ${added} 条，去重合并 ${deduped} 条`);
-      await refreshAll();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '同步失败');
-    } finally {
+      setSyncProgress(res.progress);
       setSyncingAll(false);
+      setCancellingSync(false);
+      await refreshAll();
+      showToast('已中断同步任务');
+    } catch (err) {
+      setCancellingSync(false);
+      showToast(err instanceof Error ? err.message : '中断请求失败');
     }
   }, [refreshAll, showToast]);
 
@@ -602,24 +703,55 @@ export default function App() {
               <kbd className="hidden sm:inline font-mono text-[11px] text-neutral-400">⌘K</kbd>
             </button>
 
-            <button
-              type="button"
-              onClick={handleSyncAll}
-              disabled={syncingAll}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 sm:px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span className="sm:hidden">{syncingAll ? '同步中' : '同步'}</span>
-              <span className="hidden sm:inline">{syncingAll ? '同步中...' : '同步全部'}</span>
-            </button>
+            {syncingAll ? (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSyncBannerVisible(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white tabular-nums whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>
+                    {syncProgress && syncProgress.total > 0
+                      ? `同步中 ${syncProgress.completed}/${syncProgress.total}`
+                      : '同步中'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelSync}
+                  disabled={cancellingSync}
+                  aria-label="中断同步"
+                  className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                  <span>{cancellingSync ? '中断中' : '中断'}</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSyncAll}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 sm:px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="sm:hidden">同步</span>
+                <span className="hidden sm:inline">同步全部</span>
+              </button>
+            )}
           </div>
         </header>
 
         {/* Main Viewport */}
         <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-6">
+          {syncBannerVisible && syncProgress && syncProgress.status !== 'idle' && (
+            <SyncProgressBanner
+              progress={syncProgress}
+              cancelling={cancellingSync}
+              onCancel={handleCancelSync}
+              onDismiss={() => setSyncBannerVisible(false)}
+            />
+          )}
           {section === 'inbox' && (
             <InboxView
               items={items}
@@ -673,6 +805,11 @@ export default function App() {
               sources={sources}
               categories={categoriesList}
               credentialsStatus={credentialsStatus}
+              syncingAll={syncingAll}
+              syncProgress={syncProgress}
+              cancellingSync={cancellingSync}
+              onSyncAll={handleSyncAll}
+              onCancelSync={handleCancelSync}
               onRefresh={refreshAll}
             />
           )}
@@ -713,13 +850,15 @@ export default function App() {
             interestProfile &&
             rankingWeights &&
             llmConfig &&
-            notificationConfig && (
+            notificationConfig &&
+            proxyConfig && (
               <SettingsView
                 appSettings={appSettings}
                 interestProfile={interestProfile}
                 rankingWeights={rankingWeights}
                 llmConfig={llmConfig}
                 notificationConfig={notificationConfig}
+                proxyConfig={proxyConfig}
                 theme={theme}
                 onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
                 onRefreshAll={refreshAll}

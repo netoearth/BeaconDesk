@@ -8,6 +8,7 @@ import {
   validateExternalFetchUrl,
 } from '../core/urlAndSanitize';
 import { getConnectorSecrets, getDb } from './db';
+import { fetchWithOptionalDispatcher } from './proxy';
 
 export interface RawFetchedEntry {
   externalId: string;
@@ -45,8 +46,17 @@ async function assertSafeHostname(hostname: string): Promise<void> {
 
 export async function safeExternalFetch(
   rawUrl: string,
-  options?: { etag?: string | null; headers?: Record<string, string>; timeoutMs?: number }
+  options?: {
+    etag?: string | null;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
 ): Promise<Response> {
+  if (options?.signal?.aborted) {
+    throw new DOMException('同步已被中断', 'AbortError');
+  }
+
   const checked = validateExternalFetchUrl(rawUrl);
   if (!checked.ok) {
     throw new Error(checked.reason);
@@ -54,8 +64,16 @@ export async function safeExternalFetch(
 
   await assertSafeHostname(checked.url.hostname);
 
+  if (options?.signal?.aborted) {
+    throw new DOMException('同步已被中断', 'AbortError');
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 15_000);
+  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 12_000);
+  const combinedSignal = options?.signal
+    ? AbortSignal.any([controller.signal, options.signal])
+    : controller.signal;
+
   try {
     const headers: Record<string, string> = {
       'User-Agent': 'BeaconDesk/1.0 (+https://localhost)',
@@ -67,13 +85,17 @@ export async function safeExternalFetch(
 
     let currentUrl = checked.url.toString();
     for (let hop = 0; hop < 4; hop++) {
-      const res = await fetch(currentUrl, {
-        headers,
-        signal: controller.signal,
-        redirect: 'manual',
-      });
+      const res = await fetchWithOptionalDispatcher(
+        currentUrl,
+        {
+          headers,
+          signal: combinedSignal,
+          redirect: 'manual',
+        },
+        'sources'
+      );
 
-      if (res.status >= 300 && res.status < 400) {
+      if (res.status >= 300 && res.status < 400 && res.status !== 304) {
         const location = res.headers.get('location');
         if (!location) throw new Error(`上游返回重定向 (${res.status}) 但缺少 Location`);
         const nextUrl = new URL(location, currentUrl).toString();
@@ -152,7 +174,7 @@ function parseRssOrAtomXml(
         contentType,
       });
     }
-    return entries;
+    return entries.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
   }
 
   // RSS 1.0 / RDF
@@ -177,7 +199,7 @@ function parseRssOrAtomXml(
         contentType,
       });
     }
-    return entries;
+    return entries.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
   }
 
   // Atom / YouTube Feed
@@ -228,9 +250,10 @@ function parseRssOrAtomXml(
         contentType,
       });
     }
+    return entries.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
   }
 
-  return entries;
+  return entries.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
 }
 
 function discoverRssLinkFromHtml(html: string, baseUrl: string): string | null {
@@ -309,7 +332,7 @@ function parseJsonFeed(text: string, baseUrl: string): RawFetchedEntry[] {
   });
 }
 
-async function resolveYoutubeChannelId(input: string): Promise<string> {
+async function resolveYoutubeChannelId(input: string, signal?: AbortSignal): Promise<string> {
   const trimmed = input.trim();
   if (/^UC[a-zA-Z0-9_-]{20,30}$/.test(trimmed)) return trimmed;
 
@@ -321,7 +344,7 @@ async function resolveYoutubeChannelId(input: string): Promise<string> {
   if (/^https?:\/\//i.test(targetUrl)) {
     const ucMatch = /youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,30})/.exec(targetUrl);
     if (ucMatch) return ucMatch[1];
-    const res = await safeExternalFetch(targetUrl);
+    const res = await safeExternalFetch(targetUrl, { signal });
     if (res.ok) {
       const html = await res.text();
       const metaMatch =
@@ -506,13 +529,20 @@ export function validateSourceConfig(
   return { ok: true };
 }
 
-export async function fetchFromConnector(source: IntelSource): Promise<ConnectorFetchResult> {
+export async function fetchFromConnector(
+  source: IntelSource,
+  options?: { signal?: AbortSignal }
+): Promise<ConnectorFetchResult> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException('同步已被中断', 'AbortError');
+  }
   const db = getDb();
   const secrets = getConnectorSecrets(db);
 
   if (source.type === 'rss' || source.type === 'news_site') {
     const url = String(source.config.url || '');
-    const res = await safeExternalFetch(url, { etag: source.cursor });
+    const res = await safeExternalFetch(url, { etag: source.cursor, signal });
     if (res.status === 304) {
       return { entries: [], nextCursor: source.cursor, notModified: true };
     }
@@ -526,7 +556,9 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
 
     const trimmed = text.trim();
     if (trimmed.startsWith('{')) {
-      const entries = parseJsonFeed(trimmed, url);
+      const entries = parseJsonFeed(trimmed, url).sort(
+        (a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
+      );
       return { entries, nextCursor: res.headers.get('etag') || source.cursor };
     }
 
@@ -534,7 +566,7 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
     if (/^<!doctype\s+html|^<html/i.test(trimmed)) {
       const discovered = discoverRssLinkFromHtml(trimmed, url);
       if (discovered) {
-        const feedRes = await safeExternalFetch(discovered, { etag: source.cursor });
+        const feedRes = await safeExternalFetch(discovered, { etag: source.cursor, signal });
         if (feedRes.status === 304) {
           return { entries: [], nextCursor: source.cursor, notModified: true };
         }
@@ -578,9 +610,9 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
 
   if (source.type === 'youtube') {
     const rawId = String(source.config.channel_id || '').trim();
-    const channelId = await resolveYoutubeChannelId(rawId);
+    const channelId = await resolveYoutubeChannelId(rawId, signal);
     const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
-    const res = await safeExternalFetch(feedUrl, { etag: source.cursor });
+    const res = await safeExternalFetch(feedUrl, { etag: source.cursor, signal });
     if (res.status === 304) {
       return { entries: [], nextCursor: source.cursor, notModified: true };
     }
@@ -600,7 +632,7 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
       }
       const offsetParam = source.cursor && /^\d+$/.test(source.cursor) ? `?offset=${Number(source.cursor) + 1}` : '';
       const apiUrl = `https://api.telegram.org/bot${secrets.telegramBotToken}/getUpdates${offsetParam}`;
-      const res = await safeExternalFetch(apiUrl);
+      const res = await safeExternalFetch(apiUrl, { signal });
       if (!res.ok) throw new Error(`Telegram Bot API 返回 HTTP ${res.status}`);
       const json = (await res.json()) as {
         ok: boolean;
@@ -634,7 +666,7 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
     const channel = String(source.config.channel || '').replace(/^@/, '').trim();
     if (!channel) throw new Error('缺少 Telegram 频道名称');
     const previewUrl = `https://t.me/s/${encodeURIComponent(channel)}`;
-    const res = await safeExternalFetch(previewUrl);
+    const res = await safeExternalFetch(previewUrl, { signal });
     if (!res.ok) {
       throw new Error(`Telegram 公开预览返回 HTTP ${res.status}`);
     }
@@ -670,7 +702,7 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
     const headers = { Authorization: `Bearer ${secrets.xBearerToken}` };
     const userRes = await safeExternalFetch(
       `https://api.twitter.com/2/users/by/username/${encodeURIComponent(username)}`,
-      { headers }
+      { headers, signal }
     );
     if (!userRes.ok) {
       throw new Error(`X API 用户查询返回 HTTP ${userRes.status}`);
@@ -681,7 +713,7 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
 
     const tweetsRes = await safeExternalFetch(
       `https://api.twitter.com/2/users/${encodeURIComponent(userId)}/tweets?max_results=10&tweet.fields=created_at`,
-      { headers }
+      { headers, signal }
     );
     if (!tweetsRes.ok) {
       throw new Error(`X API 推文拉取返回 HTTP ${tweetsRes.status}（免费层通常不支持读取，需 Basic 套餐）`);
@@ -711,6 +743,7 @@ export async function fetchFromConnector(source: IntelSource): Promise<Connector
     const url = `https://cloud.feedly.com/v3/streams/contents?streamId=${encodeURIComponent(streamId)}&unreadOnly=true&count=20${cont}`;
     const res = await safeExternalFetch(url, {
       headers: { Authorization: `Bearer ${secrets.feedlyToken}` },
+      signal,
     });
     if (!res.ok) throw new Error(`Feedly API 返回 HTTP ${res.status}`);
     const data = (await res.json()) as {

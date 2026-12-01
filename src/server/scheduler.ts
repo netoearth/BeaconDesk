@@ -160,16 +160,32 @@ async function runSchedulerTick(): Promise<void> {
 
     const nowMs = Date.now();
     const sources = listSources(db).filter((s) => s.enabled);
-
-    for (const s of sources) {
-      if (stopRequested) return;
+    const dueSources = sources.filter((s) => {
       const intervalMin = parseScheduleIntervalMinutes(s.schedule);
-      // Exponential-like backoff per PRD §4.9: 3+ failures -> at least 30m backoff
-      const effectiveIntervalMin = s.consecutiveFailures >= 3 ? Math.max(30, intervalMin) : s.consecutiveFailures >= 1 ? Math.max(5, intervalMin) : intervalMin;
+      const effectiveIntervalMin =
+        s.consecutiveFailures >= 3
+          ? Math.max(30, intervalMin)
+          : s.consecutiveFailures >= 1
+            ? Math.max(5, intervalMin)
+            : intervalMin;
       const lastSyncMs = s.lastSyncAt ? Date.parse(s.lastSyncAt) : 0;
-      if (nowMs - lastSyncMs >= effectiveIntervalMin * 60_000) {
-        await syncSingleSource(s.id);
-      }
+      return nowMs - lastSyncMs >= effectiveIntervalMin * 60_000;
+    });
+
+    if (dueSources.length > 0 && !stopRequested) {
+      const concurrency = Math.max(
+        1,
+        Math.min(12, settings.syncConcurrency ?? 6, dueSources.length)
+      );
+      let cursor = 0;
+      const runWorker = async () => {
+        while (!stopRequested) {
+          const idx = cursor++;
+          if (idx >= dueSources.length) break;
+          await syncSingleSource(dueSources[idx].id);
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
     }
 
     // Check daily digest time (HH:MM)

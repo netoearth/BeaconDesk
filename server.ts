@@ -17,6 +17,7 @@ import type {
   IntelSource,
   InterestProfile,
   LlmProviderId,
+  ProxyProtocol,
   RankingWeights,
   UsageStats,
 } from './src/core/types';
@@ -43,6 +44,7 @@ import {
   getLlmUsageSummary,
   getPublicLlmConfig,
   getPublicNotificationConfig,
+  getPublicProxyConfig,
   getRankingWeights,
   getSetting,
   insertSource,
@@ -57,6 +59,7 @@ import {
   saveEmbedding,
   saveLlmConfig,
   saveNotificationConfig,
+  saveProxyConfig,
   setSetting,
   updateItemState,
 } from './src/server/db';
@@ -64,16 +67,21 @@ import {
   batchEnrichItems,
   generateDailyDigest,
   recomputeAllItemScores,
-  syncAllEnabledSources,
   syncSingleSource,
   validateSourcesBatch,
 } from './src/server/pipeline';
+import { closeProxyDispatchers, testProxyConnection } from './src/server/proxy';
 import {
   dispatchDigestNotification,
   getSchedulerStatus,
   startBackgroundScheduler,
   stopBackgroundScheduler,
 } from './src/server/scheduler';
+import {
+  cancelTrackedConcurrentSync,
+  getSyncProgress,
+  startTrackedConcurrentSync,
+} from './src/server/syncManager';
 
 dotenv.config();
 
@@ -513,9 +521,29 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
   });
 
-  app.post('/api/sources/sync-all', requireAuth, async (_req, res) => {
-    const reports = await syncAllEnabledSources();
-    res.json({ reports });
+  app.post('/api/sources/sync-all', requireAuth, async (req, res) => {
+    const body = (req.body || {}) as { async?: boolean; concurrency?: number };
+    const concurrency = typeof body.concurrency === 'number' ? body.concurrency : undefined;
+    const run = startTrackedConcurrentSync({ concurrency });
+    if (body.async) {
+      res.status(run.alreadyRunning ? 200 : 202).json({
+        started: run.started,
+        alreadyRunning: run.alreadyRunning,
+        progress: run.progress,
+      });
+      return;
+    }
+    const reports = await run.promise;
+    res.json({ reports, progress: getSyncProgress() });
+  });
+
+  app.get('/api/sources/sync-all/status', requireAuth, (_req, res) => {
+    res.json({ progress: getSyncProgress() });
+  });
+
+  app.post('/api/sources/sync-all/cancel', requireAuth, async (_req, res) => {
+    const progress = await cancelTrackedConcurrentSync(false);
+    res.json({ ok: true, progress });
   });
 
   app.post('/api/sources/preview', requireAuth, async (req, res) => {
@@ -951,6 +979,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json(result);
   });
 
+  app.post('/api/proxy/test', requireAuth, async (req, res) => {
+    const body = (req.body || {}) as {
+      url?: string;
+      protocol?: ProxyProtocol;
+      host?: string;
+      port?: number;
+      username?: string;
+      password?: string;
+      testUrl?: string;
+    };
+    const result = await testProxyConnection(body);
+    res.json(result);
+  });
+
   app.post('/api/notifications/test', requireAuth, async (_req, res) => {
     const digests = listDigests(db, 1);
     if (digests.length === 0) {
@@ -968,6 +1010,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       rankingWeights: getRankingWeights(db),
       llmConfig: getPublicLlmConfig(db),
       notificationConfig: getPublicNotificationConfig(db),
+      proxyConfig: getPublicProxyConfig(db),
       credentialsStatus: getConnectorCredentialsStatus(db),
       scheduler: getSchedulerStatus(),
     });
@@ -998,6 +1041,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         quietHoursEnd: string;
         maxAlertsPerDay: number;
       }>;
+      proxyConfig: Partial<{
+        enabled: boolean;
+        url: string;
+        protocol: ProxyProtocol;
+        host: string;
+        port: number;
+        username: string;
+        password: string;
+        clearPassword: boolean;
+        applyToSources: boolean;
+        applyToLlm: boolean;
+        bypassHosts: string;
+      }>;
     }>;
 
     if (body.llmConfig) {
@@ -1010,6 +1066,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         }
       }
       saveLlmConfig(db, body.llmConfig);
+    }
+
+    if (body.proxyConfig) {
+      try {
+        saveProxyConfig(db, body.proxyConfig);
+        closeProxyDispatchers();
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : '代理配置无效' });
+        return;
+      }
     }
 
     if (body.notificationConfig) {
@@ -1044,6 +1110,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       rankingWeights: getRankingWeights(db),
       llmConfig: getPublicLlmConfig(db),
       notificationConfig: getPublicNotificationConfig(db),
+      proxyConfig: getPublicProxyConfig(db),
       credentialsStatus: getConnectorCredentialsStatus(db),
       scheduler: getSchedulerStatus(),
     });
@@ -1142,7 +1209,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         httpServer,
         port: actualPort,
         close: async () => {
+          await cancelTrackedConcurrentSync(true);
           await stopBackgroundScheduler();
+          closeProxyDispatchers();
           if (viteServerClose) await viteServerClose();
           await new Promise<void>((resClose) => {
             httpServer.close(() => resClose());

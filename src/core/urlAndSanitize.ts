@@ -165,3 +165,100 @@ export function estimateReadingTimeMinutes(text: string): number {
   const minutes = Math.ceil(cjkChars / 420 + nonCjkWords / 220);
   return Math.max(1, Math.min(60, minutes));
 }
+
+export type ParsedProxyProtocol = 'http' | 'https' | 'socks5' | 'socks4';
+
+export interface ParsedProxyUrl {
+  protocol: ParsedProxyProtocol;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+}
+
+export function parseProxyUrl(raw: string): { ok: true; value: ParsedProxyUrl } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: '代理地址不能为空' };
+  }
+  const normalizedInput = /^[a-z0-9]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(normalizedInput);
+  } catch {
+    return { ok: false, error: '代理 URL 格式无效，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808' };
+  }
+
+  const rawProto = parsed.protocol.replace(/:$/, '').toLowerCase();
+  let protocol: ParsedProxyProtocol;
+  if (rawProto === 'http') protocol = 'http';
+  else if (rawProto === 'https') protocol = 'https';
+  else if (rawProto === 'socks5' || rawProto === 'socks5h' || rawProto === 'socks') protocol = 'socks5';
+  else if (rawProto === 'socks4' || rawProto === 'socks4a') protocol = 'socks4';
+  else {
+    return { ok: false, error: '代理仅支持 HTTP / HTTPS / SOCKS5 / SOCKS4 协议' };
+  }
+
+  const host = parsed.hostname.trim().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return { ok: false, error: '代理主机地址不能为空' };
+  }
+
+  const defaultPort = protocol === 'https' ? 443 : protocol === 'http' ? 80 : 1080;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, error: '代理端口必须为 1–65535 之间的整数' };
+  }
+
+  const safeDecode = (v: string) => {
+    try {
+      return decodeURIComponent(v);
+    } catch {
+      return v;
+    }
+  };
+
+  return {
+    ok: true,
+    value: {
+      protocol,
+      host,
+      port,
+      username: parsed.username ? safeDecode(parsed.username) : '',
+      password: parsed.password ? safeDecode(parsed.password) : '',
+    },
+  };
+}
+
+export function formatProxyDisplayUrl(
+  protocol: ParsedProxyProtocol,
+  host: string,
+  port: number
+): string {
+  if (!host) return '';
+  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `${protocol}://${formattedHost}:${port}`;
+}
+
+export function shouldBypassProxy(targetHostname: string, bypassHosts: string): boolean {
+  const host = targetHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || !bypassHosts.trim()) return false;
+  const rules = bypassHosts
+    .split(/[\s,;]+/)
+    .map((r) => r.trim().toLowerCase())
+    .filter(Boolean);
+  for (const rule of rules) {
+    if (rule === '*') return true;
+    if (rule === host) return true;
+    if (rule.startsWith('*.')) {
+      const suffix = rule.slice(1); // ".example.com"
+      if (host.endsWith(suffix) || host === suffix.slice(1)) return true;
+    } else if (rule.startsWith('.')) {
+      if (host.endsWith(rule) || host === rule.slice(1)) return true;
+    } else if (host.endsWith(`.${rule}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+

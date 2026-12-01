@@ -44,6 +44,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   onboardingCompleted: false,
   passwordEnabled: false,
   autoSyncEnabled: true,
+  syncConcurrency: 6,
 };
 
 export { DEFAULT_RANKING_WEIGHTS };

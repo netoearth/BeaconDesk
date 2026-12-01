@@ -6,6 +6,9 @@ import {
   validateExternalFetchUrl,
   stripHtmlToCleanText,
   estimateReadingTimeMinutes,
+  parseProxyUrl,
+  formatProxyDisplayUrl,
+  shouldBypassProxy,
 } from './urlAndSanitize';
 import {
   computeContentHash,
@@ -344,5 +347,46 @@ test('688-feed OPML parser preserves category attributes, deduplicates canonical
     'https://example.com/rss.xml'
   );
 });
+
+test('Proxy URL parser handles HTTP/HTTPS/SOCKS5/SOCKS4, auth credentials, validation, and bypass rules', () => {
+  const clash = parseProxyUrl('http://127.0.0.1:7890');
+  assert.equal(clash.ok, true);
+  if (clash.ok) {
+    assert.equal(clash.value.protocol, 'http');
+    assert.equal(clash.value.host, '127.0.0.1');
+    assert.equal(clash.value.port, 7890);
+    assert.equal(formatProxyDisplayUrl(clash.value.protocol, clash.value.host, clash.value.port), 'http://127.0.0.1:7890');
+  }
+
+  const v2ray = parseProxyUrl('socks5://user%40org:p%40ss@127.0.0.1:10808');
+  assert.equal(v2ray.ok, true);
+  if (v2ray.ok) {
+    assert.equal(v2ray.value.protocol, 'socks5');
+    assert.equal(v2ray.value.port, 10808);
+    assert.equal(v2ray.value.username, 'user@org');
+    assert.equal(v2ray.value.password, 'p@ss');
+  }
+
+  const socks4 = parseProxyUrl('socks4://proxy.example.com:1080');
+  assert.equal(socks4.ok, true);
+  if (socks4.ok) {
+    assert.equal(socks4.value.protocol, 'socks4');
+  }
+
+  const ipv6Formatted = formatProxyDisplayUrl('http', '::1', 7890);
+  assert.equal(ipv6Formatted, 'http://[::1]:7890');
+
+  assert.equal(parseProxyUrl('').ok, false);
+  assert.equal(parseProxyUrl('ftp://127.0.0.1:21').ok, false);
+  assert.equal(parseProxyUrl('http://127.0.0.1:99999').ok, false);
+
+  const bypassRules = 'localhost, 127.0.0.1, *.cn, .internal';
+  assert.equal(shouldBypassProxy('localhost', bypassRules), true);
+  assert.equal(shouldBypassProxy('sspai.cn', bypassRules), true);
+  assert.equal(shouldBypassProxy('news.sina.cn', bypassRules), true);
+  assert.equal(shouldBypassProxy('api.corp.internal', bypassRules), true);
+  assert.equal(shouldBypassProxy('hnrss.org', bypassRules), false);
+});
+
 
 

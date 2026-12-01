@@ -9,6 +9,7 @@ import {
 } from '../core/urlAndSanitize';
 import { enrichItemContent, generateEmbedding, synthesizeDigestSummary } from './ai';
 import { fetchFromConnector, previewConnectorFetch } from './connectors';
+import { formatNetworkError } from './proxy';
 import {
   getAppSettings,
   getDb,
@@ -26,7 +27,7 @@ import {
 export interface SyncReport {
   sourceId: string;
   sourceName: string;
-  status: 'success' | 'failed';
+  status: 'success' | 'failed' | 'cancelled';
   itemsFetched: number;
   itemsNew: number;
   itemsDeduped: number;
@@ -35,7 +36,22 @@ export interface SyncReport {
   note?: string;
 }
 
-export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
+function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof Error && (err.name === 'AbortError' || err.message.includes('已被中断'))) {
+    return true;
+  }
+  return false;
+}
+
+export async function syncSingleSource(
+  sourceId: string,
+  options?: {
+    signal?: AbortSignal;
+    sharedItemsPool?: IntelItem[];
+  }
+): Promise<SyncReport> {
   const db = getDb();
   const source = getSourceById(db, sourceId);
   if (!source) {
@@ -45,9 +61,22 @@ export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
   const startedAt = Date.now();
   const jobId = `job-${crypto.randomUUID().slice(0, 8)}`;
 
+  if (options?.signal?.aborted) {
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      status: 'cancelled',
+      itemsFetched: 0,
+      itemsNew: 0,
+      itemsDeduped: 0,
+      durationMs: 0,
+      error: '同步已中断',
+    };
+  }
+
   try {
-    const result = await fetchFromConnector(source);
-    const existingItems = listAllItems(db);
+    const result = await fetchFromConnector(source, { signal: options?.signal });
+    const existingItems = options?.sharedItemsPool ?? listAllItems(db);
     const profile = getInterestProfile(db);
     const weights = getRankingWeights(db);
     const readTopicSet = new Set(
@@ -57,37 +86,44 @@ export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
     let itemsNew = 0;
     let itemsDeduped = 0;
 
-    for (const entry of result.entries) {
-      const fetchedAt = new Date().toISOString();
-      const dup = findDuplicateMatch(
-        {
+    // Sort newest first so latest intel is processed immediately
+    const sortedEntries = [...result.entries].sort(
+      (a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
+    );
+
+    for (const entry of sortedEntries) {
+      if (options?.signal?.aborted) {
+        return {
           sourceId: source.id,
           sourceName: source.name,
-          sourceType: source.type,
-          externalId: entry.externalId,
-          url: entry.url,
-          title: entry.title,
-          cleanContent: entry.cleanContent,
-          fetchedAt,
-        },
-        existingItems
-      );
+          status: 'cancelled',
+          itemsFetched: sortedEntries.length,
+          itemsNew,
+          itemsDeduped,
+          durationMs: Date.now() - startedAt,
+          error: '同步已中断',
+        };
+      }
+
+      const fetchedAt = new Date().toISOString();
+      const candidate = {
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceType: source.type,
+        externalId: entry.externalId,
+        url: entry.url,
+        title: entry.title,
+        cleanContent: entry.cleanContent,
+        fetchedAt,
+      };
+      const dup = findDuplicateMatch(candidate, existingItems);
 
       if (dup.matched) {
         itemsDeduped++;
         if (dup.reason !== 'external_id') {
           const primary = existingItems.find((i) => i.id === dup.primaryItemId);
           if (primary) {
-            const merged = mergeDuplicateSourceRef(primary.duplicateSources, {
-              sourceId: source.id,
-              sourceName: source.name,
-              sourceType: source.type,
-              externalId: entry.externalId,
-              url: entry.url,
-              title: entry.title,
-              cleanContent: entry.cleanContent,
-              fetchedAt,
-            });
+            const merged = mergeDuplicateSourceRef(primary.duplicateSources, candidate);
             primary.duplicateSources = merged;
             db.prepare('UPDATE items SET duplicate_sources = ? WHERE id = ?').run(
               JSON.stringify(merged),
@@ -105,8 +141,29 @@ export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
           sourceName: source.name,
           sourceCategory: source.category,
         },
-        profile
+        profile,
+        { signal: options?.signal }
       );
+
+      if (options?.signal?.aborted) {
+        return {
+          sourceId: source.id,
+          sourceName: source.name,
+          status: 'cancelled',
+          itemsFetched: sortedEntries.length,
+          itemsNew,
+          itemsDeduped,
+          durationMs: Date.now() - startedAt,
+          error: '同步已中断',
+        };
+      }
+
+      // Re-check against shared pool after async enrichment in case a concurrent worker inserted it
+      const postDup = findDuplicateMatch(candidate, existingItems);
+      if (postDup.matched) {
+        itemsDeduped++;
+        continue;
+      }
 
       const id = `item-${crypto.randomUUID().slice(0, 8)}`;
       const clusterId = `cluster-${crypto.randomUUID().slice(0, 8)}`;
@@ -194,7 +251,20 @@ export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
     };
   } catch (err) {
     const durationMs = Date.now() - startedAt;
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    if (options?.signal?.aborted || isAbortError(err)) {
+      return {
+        sourceId: source.id,
+        sourceName: source.name,
+        status: 'cancelled',
+        itemsFetched: 0,
+        itemsNew: 0,
+        itemsDeduped: 0,
+        durationMs,
+        error: '同步已中断',
+      };
+    }
+
+    const errorMsg = formatNetworkError(err);
     const nowIso = new Date().toISOString();
     const nextFailures = source.consecutiveFailures + 1;
     const autoPaused = nextFailures >= 10;
@@ -232,15 +302,52 @@ export async function syncSingleSource(sourceId: string): Promise<SyncReport> {
   }
 }
 
-export async function syncAllEnabledSources(): Promise<SyncReport[]> {
+export async function syncAllEnabledSources(options?: {
+  concurrency?: number;
+  signal?: AbortSignal;
+  onSourceStart?: (source: IntelSource) => void;
+  onSourceComplete?: (report: SyncReport, source: IntelSource) => void;
+}): Promise<SyncReport[]> {
   const db = getDb();
+  const settings = getAppSettings(db);
   const sources = listSources(db).filter((s) => s.enabled);
-  // Failure-isolated sequential/bounded execution so one failing source never blocks others
+  if (sources.length === 0) return [];
+
+  // Prioritize healthy, high-priority, least-recently-synced sources first
+  sources.sort((a, b) => {
+    const aFailing = a.consecutiveFailures > 0 ? 1 : 0;
+    const bFailing = b.consecutiveFailures > 0 ? 1 : 0;
+    if (aFailing !== bFailing) return aFailing - bFailing;
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    const aSync = a.lastSyncAt ? Date.parse(a.lastSyncAt) : 0;
+    const bSync = b.lastSyncAt ? Date.parse(b.lastSyncAt) : 0;
+    return aSync - bSync;
+  });
+
+  const concurrency = Math.max(
+    1,
+    Math.min(20, Math.round(options?.concurrency ?? settings.syncConcurrency ?? 6), sources.length)
+  );
+  const sharedItemsPool = listAllItems(db);
   const reports: SyncReport[] = [];
-  for (const s of sources) {
-    const rep = await syncSingleSource(s.id);
-    reports.push(rep);
-  }
+  let cursor = 0;
+
+  const runWorker = async () => {
+    while (!options?.signal?.aborted) {
+      const idx = cursor++;
+      if (idx >= sources.length) break;
+      const src = sources[idx];
+      options?.onSourceStart?.(src);
+      const rep = await syncSingleSource(src.id, {
+        signal: options?.signal,
+        sharedItemsPool,
+      });
+      reports.push(rep);
+      options?.onSourceComplete?.(rep, src);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
   return reports;
 }
 
