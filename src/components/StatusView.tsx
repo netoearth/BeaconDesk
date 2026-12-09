@@ -41,11 +41,11 @@ export const StatusView: React.FC<StatusViewProps> = ({
         lastError: string | null;
       }>('/api/items/batch-enrich', {
         method: 'POST',
-        body: JSON.stringify({ limit: 8 }),
+        body: JSON.stringify({ limit: 30, concurrency: 4 }),
       });
       if (res.succeeded > 0) {
         setBatchMsg(
-          `批量 AI 提炼完成：成功 ${res.succeeded} 条${res.failed > 0 ? `，失败 ${res.failed} 条（${res.lastError}）` : ''}`
+          `批量 AI 提炼与打分完成：成功 ${res.succeeded} 条${res.failed > 0 ? `，失败 ${res.failed} 条（${res.lastError}）` : ''}`
         );
       } else {
         setBatchMsg(res.lastError || '未能完成 AI 提炼，请检查大模型接口配置');
@@ -86,7 +86,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
             ) : (
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            批量 AI 提炼未读条目
+            批量 AI 提炼与打分 (30条)
           </button>
         </div>
       </div>

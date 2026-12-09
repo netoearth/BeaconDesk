@@ -127,7 +127,7 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
     const deleteCatJson = (await deleteCatRes.json()) as { categories: string[] };
     assert.ok(!deleteCatJson.categories.includes('量子/前沿物理'));
 
-    // 4. AI/Heuristic Auto-Organize categories & tracked topics (auto-creating new categories)
+    // 4. AI/Heuristic Auto-Organize categories & tracked topics over 685+ sources (chunked multi-batch)
     await fetch(`${baseUrl}/api/sources`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -146,13 +146,19 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
     });
     assert.equal(orgRes.status, 200);
     const orgJson = (await orgRes.json()) as {
-      result: { sourcesUpdated: number; newCategoriesCreated: string[]; newTopicsAdded: string[] };
+      result: {
+        sourcesUpdated: number;
+        newCategoriesCreated: string[];
+        newTopicsAdded: string[];
+        batchesProcessed?: number;
+      };
       categories: string[];
     };
     assert.ok(orgJson.categories.includes('生物医药'));
     assert.ok(orgJson.result.sourcesUpdated >= 1);
+    assert.ok((orgJson.result.batchesProcessed ?? 1) > 1, 'Expected multi-batch processing for >685 sources');
 
-    // 5. Enhanced Daily Digest synthesis fields
+    // 5. Enhanced Daily Digest synthesis fields (incl. categoryHighlights)
     const digestRes = await fetch(`${baseUrl}/api/digests/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -166,6 +172,7 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
         keyTrends?: Array<{ theme: string; summary: string }>;
         actionItems?: string[];
         editorNote?: string;
+        categoryHighlights?: Record<string, string>;
         mustRead: unknown[];
       };
     };
@@ -174,6 +181,7 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
     assert.ok(Array.isArray(digest.keyTrends) && digest.keyTrends.length > 0);
     assert.ok(Array.isArray(digest.actionItems) && digest.actionItems.length > 0);
     assert.ok(typeof digest.editorNote === 'string' && digest.editorNote.length > 0);
+    assert.ok(digest.categoryHighlights && Object.keys(digest.categoryHighlights).length > 0);
 
     // 6. Proxy settings persistence (encrypted password, never leaked) & connectivity diagnostics
     const saveProxyRes = await fetch(`${baseUrl}/api/settings`, {
@@ -332,6 +340,138 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
     assert.ok(
       cancelJson.progress.status === 'cancelled' || cancelJson.progress.status === 'completed'
     );
+
+    // 8. Date-bucketed paginated /api/items, lightweight list projection vs GET /api/items/:id, and concurrent batch enrichment
+    const { getDb, insertItem, listSources } = await import('./db');
+    const db = getDb();
+    const benchSource = listSources(db)[0];
+    assert.ok(benchSource, 'Expected seeded or imported sources in DB');
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const largeCleanBody = '深度技术架构基准测试与实验结论分析。'.repeat(120);
+    for (let i = 0; i < 60; i++) {
+      const bucketAgeDays = i < 20 ? 0 : i < 35 ? 1 : i < 50 ? 4 : 20;
+      const pubIso = new Date(now - bucketAgeDays * dayMs - (i % 10) * 60_000).toISOString();
+      insertItem(db, {
+        id: `bulk-item-${i}`,
+        sourceId: benchSource.id,
+        sourceName: benchSource.name,
+        sourceType: benchSource.type,
+        externalId: `bulk-ext-${i}`,
+        url: `https://example.org/bulk/${i}`,
+        canonicalUrl: `https://example.org/bulk/${i}`,
+        title: `Bulk Benchmark Article #${i}: Agent Systems & Indexing`,
+        author: 'Benchmarker',
+        publishedAt: pubIso,
+        fetchedAt: pubIso,
+        language: 'zh',
+        contentType: 'article',
+        rawContent: `<p>${largeCleanBody}</p>`,
+        cleanContent: largeCleanBody,
+        summary: `Bulk summary ${i}`,
+        keyPoints: ['Point 1', 'Point 2', 'Point 3'],
+        categories: [{ name: 'AI/大模型', confidence: 0.9 }],
+        primaryCategory: 'AI/大模型',
+        topics: ['Agent', 'Benchmark'],
+        entities: ['BeaconDesk'],
+        whyRecommended: 'Bench test',
+        readingTimeMin: 6,
+        contentHash: `hash-bulk-${i}`,
+        simhash: `00000000000000${i.toString(16).padStart(2, '0')}`,
+        clusterId: `cluster-bulk-${i}`,
+        qualityScore: 0.85,
+        computedScore: 0.82,
+        status: 'ready',
+        duplicateSources: [],
+        read: false,
+        saved: false,
+        hidden: false,
+        rating: null,
+        note: '',
+        readAt: null,
+      });
+    }
+
+    const page1Res = await fetch(`${baseUrl}/api/items?view=inbox&limit=25&offset=0&tzOffset=0`);
+    assert.equal(page1Res.status, 200);
+    const page1 = (await page1Res.json()) as {
+      items: Array<{ id: string; cleanContent: string; rawContent: string }>;
+      total: number;
+      hasMore: boolean;
+      dateBuckets: {
+        all: number;
+        today: number;
+        yesterday: number;
+        week: number;
+        older: number;
+        days: Array<{ date: string; total: number }>;
+      };
+    };
+    assert.equal(page1.items.length, 25);
+    assert.equal(page1.hasMore, true);
+    assert.ok(page1.total >= 60);
+    assert.ok(page1.dateBuckets.today >= 20);
+    assert.ok(page1.dateBuckets.yesterday >= 15);
+    assert.ok(page1.dateBuckets.older >= 10);
+    // List payload omits heavy multi-KB cleanContent/rawContent
+    assert.equal(page1.items[0].cleanContent, '');
+    assert.equal(page1.items[0].rawContent, '');
+
+    const todayFilterRes = await fetch(`${baseUrl}/api/items?view=inbox&date=today&limit=10&offset=0&tzOffset=0`);
+    const todayFilterJson = (await todayFilterRes.json()) as { items: unknown[]; total: number; hasMore: boolean };
+    assert.equal(todayFilterJson.items.length, 10);
+    assert.equal(todayFilterJson.total, 20);
+    assert.equal(todayFilterJson.hasMore, true);
+
+    const exactDateKey = new Date(now - 20 * dayMs).toISOString().slice(0, 10);
+    const exactFilterRes = await fetch(
+      `${baseUrl}/api/items?view=inbox&date=${exactDateKey}&limit=30&offset=0&tzOffset=0`
+    );
+    const exactFilterJson = (await exactFilterRes.json()) as { items: unknown[]; total: number };
+    assert.equal(exactFilterJson.total, 10);
+    assert.equal(exactFilterJson.items.length, 10);
+
+    // Full item hydration via /api/items/:id preserves cleanContent & related items
+    const fullItemRes = await fetch(`${baseUrl}/api/items/bulk-item-0`);
+    assert.equal(fullItemRes.status, 200);
+    const fullItemJson = (await fullItemRes.json()) as { item: { cleanContent: string }; related: unknown[] };
+    assert.ok(fullItemJson.item.cleanContent.length > 500);
+    assert.ok(Array.isArray(fullItemJson.related));
+
+    // Strict batch enrich cleanly short-circuits without API key
+    const strictBatchRes = await fetch(`${baseUrl}/api/items/batch-enrich`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit: 12, concurrency: 4 }),
+    });
+    assert.equal(strictBatchRes.status, 200);
+    const strictBatchJson = (await strictBatchRes.json()) as {
+      processed: number;
+      succeeded: number;
+      failed: number;
+      lastError: string | null;
+    };
+    assert.equal(strictBatchJson.succeeded, 0);
+    assert.ok(strictBatchJson.failed >= 1);
+    assert.ok(strictBatchJson.lastError && strictBatchJson.lastError.includes('API Key'));
+
+    // Concurrent batch enrich with allowFallback=true processes all 12 items and persists aiScore + aiScoreReason
+    const batchRes = await fetch(`${baseUrl}/api/items/batch-enrich`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit: 12, concurrency: 4, allowFallback: true }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchJson = (await batchRes.json()) as { processed: number; succeeded: number };
+    assert.equal(batchJson.processed, 12);
+    assert.equal(batchJson.succeeded, 12);
+    const scoredCheck = (await (await fetch(`${baseUrl}/api/items?view=inbox&limit=100`)).json()) as {
+      items: Array<{ aiScore?: number; aiScoreReason?: string }>;
+    };
+    const scoredCount = scoredCheck.items.filter(
+      (it) => typeof it.aiScore === 'number' && it.aiScore > 0 && !!it.aiScoreReason
+    ).length;
+    assert.ok(scoredCount >= 12, `Expected at least 12 scored items, got ${scoredCount}`);
   } finally {
     await srv.close();
     closeDb();

@@ -32,6 +32,7 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
   onOpenRelated,
   onGoToSettings,
 }) => {
+  const [fullItem, setFullItem] = useState<IntelItem | null>(null);
   const [note, setNote] = useState('');
   const [savingNote, setSavingNote] = useState(false);
   const [enriching, setEnriching] = useState(false);
@@ -40,12 +41,27 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
   const [fontScale, setFontScale] = useState<'sm' | 'base' | 'lg'>('base');
 
   useEffect(() => {
-    if (!item) return;
+    if (!item) {
+      setFullItem(null);
+      return;
+    }
+    setFullItem(item);
     setNote(item.note || '');
     setEnrichError(null);
+    let active = true;
     apiRequest<{ item: IntelItem; related: IntelItem[] }>(`/api/items/${item.id}`)
-      .then((res) => setRelated(res.related))
-      .catch(() => setRelated([]));
+      .then((res) => {
+        if (!active) return;
+        setFullItem(res.item);
+        setNote(res.item.note || '');
+        setRelated(res.related);
+      })
+      .catch(() => {
+        if (active) setRelated([]);
+      });
+    return () => {
+      active = false;
+    };
   }, [item?.id]);
 
   useEffect(() => {
@@ -57,15 +73,17 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [item, onClose]);
 
-  if (!item) return null;
+  const activeItem = fullItem && item && fullItem.id === item.id ? fullItem : item;
+  if (!activeItem) return null;
 
   const handleSaveNote = async () => {
     setSavingNote(true);
     try {
-      const res = await apiRequest<{ item: IntelItem }>(`/api/items/${item.id}/state`, {
+      const res = await apiRequest<{ item: IntelItem }>(`/api/items/${activeItem.id}/state`, {
         method: 'PATCH',
         body: JSON.stringify({ note }),
       });
+      setFullItem(res.item);
       onItemUpdated(res.item);
     } finally {
       setSavingNote(false);
@@ -73,10 +91,11 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
   };
 
   const handleToggleState = async (patch: Partial<{ read: boolean; saved: boolean; hidden: boolean }>) => {
-    const res = await apiRequest<{ item: IntelItem }>(`/api/items/${item.id}/state`, {
+    const res = await apiRequest<{ item: IntelItem }>(`/api/items/${activeItem.id}/state`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+    setFullItem(res.item);
     onItemUpdated(res.item);
     if (patch.hidden) onClose();
   };
@@ -85,9 +104,10 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
     setEnriching(true);
     setEnrichError(null);
     try {
-      const res = await apiRequest<{ item: IntelItem }>(`/api/items/${item.id}/enrich`, {
+      const res = await apiRequest<{ item: IntelItem }>(`/api/items/${activeItem.id}/enrich`, {
         method: 'POST',
       });
+      setFullItem(res.item);
       onItemUpdated(res.item);
     } catch (err) {
       setEnrichError(err instanceof Error ? err.message : 'AI 分析失败');
@@ -104,7 +124,7 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
       className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[1px]"
       role="dialog"
       aria-modal="true"
-      aria-label={`阅读详情：${item.title}`}
+      aria-label={`阅读详情：${activeItem.title}`}
       onClick={onClose}
     >
       <div
@@ -115,37 +135,37 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
         <div className="sticky top-0 z-10 flex items-center justify-between gap-3 px-5 py-3.5 border-b border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8]/95 dark:bg-[#14171A]/95 backdrop-blur">
           <div className="flex items-center gap-2 min-w-0 text-xs text-neutral-500 dark:text-neutral-400">
             <span className="font-medium text-neutral-800 dark:text-neutral-200 truncate">
-              {item.sourceName}
+              {activeItem.sourceName}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="tabular-nums shrink-0">{formatRelativeTime(item.publishedAt)}</span>
+            <span className="tabular-nums shrink-0">{formatRelativeTime(activeItem.publishedAt)}</span>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => handleToggleState({ read: !item.read })}
+              onClick={() => handleToggleState({ read: !activeItem.read })}
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                item.read
+                activeItem.read
                   ? 'bg-teal-700 text-white'
                   : 'border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
               }`}
             >
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
-              {item.read ? '已读' : '标为已读'}
+              {activeItem.read ? '已读' : '标为已读'}
             </button>
 
             <button
               type="button"
-              onClick={() => handleToggleState({ saved: !item.saved })}
+              onClick={() => handleToggleState({ saved: !activeItem.saved })}
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                item.saved
+                activeItem.saved
                   ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800'
                   : 'border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
               }`}
             >
               <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
-              {item.saved ? '已收藏' : '收藏'}
+              {activeItem.saved ? '已收藏' : '收藏'}
             </button>
 
             <button
@@ -163,26 +183,34 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
         <div className="p-5 sm:p-7 space-y-6 flex-1">
           <header className="space-y-3">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400">
-              <span>{formatSourceTypeLabel(item.sourceType)}</span>
+              <span>{formatSourceTypeLabel(activeItem.sourceType)}</span>
               <span aria-hidden="true">·</span>
-              <span>{item.primaryCategory}</span>
+              <span>{activeItem.primaryCategory}</span>
               <span aria-hidden="true">·</span>
-              <span>作者：{item.author || item.sourceName}</span>
+              <span>作者：{activeItem.author || activeItem.sourceName}</span>
               <span aria-hidden="true">·</span>
-              <span className="tabular-nums">约 {item.readingTimeMin} 分钟</span>
+              <span className="tabular-nums">约 {activeItem.readingTimeMin} 分钟</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono text-teal-800 dark:text-teal-300 tabular-nums">
-                评分 {item.computedScore.toFixed(2)}
+                评分 {activeItem.computedScore.toFixed(2)}
               </span>
+              {typeof activeItem.aiScore === 'number' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-neutral-600 dark:text-neutral-300 tabular-nums">
+                    AI 质评 {activeItem.aiScore.toFixed(2)}
+                  </span>
+                </>
+              )}
             </div>
 
             <h2 className="text-xl sm:text-2xl font-bold leading-snug text-neutral-900 dark:text-neutral-100">
-              {item.title}
+              {activeItem.title}
             </h2>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <a
-                href={safeExternalHref(item.url)}
+                href={safeExternalHref(activeItem.url)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-800 transition-colors whitespace-nowrap"
@@ -202,7 +230,7 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
                   ) : (
                     <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  AI 重新提炼摘要
+                  AI 重新提炼与打分
                 </button>
 
                 <div className="flex items-center rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 p-0.5 text-xs">
@@ -245,27 +273,35 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
 
           {/* AI Summary Box */}
           <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                 AI 摘要与核心要点
               </h3>
-              <span className="text-xs text-neutral-500 dark:text-neutral-400">
-                {item.topics.join(' · ')}
+              <span className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                {activeItem.topics.join(' · ')}
               </span>
             </div>
             <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">
-              {item.summary}
+              {activeItem.summary}
             </p>
-            {item.keyPoints.length > 0 && (
+            {activeItem.keyPoints.length > 0 && (
               <ul className="space-y-1.5 text-sm text-neutral-700 dark:text-neutral-300 list-disc pl-5">
-                {item.keyPoints.map((kp, i) => (
+                {activeItem.keyPoints.map((kp, i) => (
                   <li key={i}>{kp}</li>
                 ))}
               </ul>
             )}
-            <p className="pt-2 border-t border-neutral-100 dark:border-neutral-800 text-xs text-teal-800 dark:text-teal-300">
-              为什么推荐给我：{item.whyRecommended}
-            </p>
+            <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800 space-y-1 text-xs">
+              <p className="text-teal-800 dark:text-teal-300">
+                为什么推荐给我：{activeItem.whyRecommended}
+              </p>
+              {activeItem.aiScoreReason && (
+                <p className="text-neutral-500 dark:text-neutral-400">
+                  AI 质量打分说明（{typeof activeItem.aiScore === 'number' ? activeItem.aiScore.toFixed(2) : '-'}）：
+                  {activeItem.aiScoreReason}
+                </p>
+              )}
+            </div>
           </section>
 
           {/* Cleaned Reader Content */}
@@ -276,18 +312,20 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
             <div
               className={`${bodySizeClass} leading-relaxed text-neutral-800 dark:text-neutral-200 whitespace-pre-line`}
             >
-              {item.cleanContent || item.rawContent || '当前来源仅提供了标题与外链，请点击上方「阅读原文」查看完整网页。'}
+              {activeItem.cleanContent ||
+                activeItem.rawContent ||
+                '当前来源仅提供了标题与外链，请点击上方「阅读原文」查看完整网页。'}
             </div>
           </section>
 
           {/* Cross-Source Duplicate Info */}
-          {item.duplicateSources.length > 0 && (
+          {activeItem.duplicateSources.length > 0 && (
             <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-4 space-y-2">
               <h3 className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-                跨源去重合并来源（{item.duplicateSources.length}）
+                跨源去重合并来源（{activeItem.duplicateSources.length}）
               </h3>
               <ul className="space-y-1.5 text-xs">
-                {item.duplicateSources.map((dup, idx) => (
+                {activeItem.duplicateSources.map((dup, idx) => (
                   <li key={idx} className="flex items-center justify-between gap-2 text-neutral-600 dark:text-neutral-400">
                     <span className="truncate">
                       {dup.sourceName} · {dup.title}
@@ -315,9 +353,9 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onFeedback(item, 'useful')}
+                  onClick={() => onFeedback(activeItem, 'useful')}
                   className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors ${
-                    item.rating === 1
+                    activeItem.rating === 1
                       ? 'bg-teal-700 text-white border-teal-700'
                       : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
                   }`}
@@ -326,9 +364,9 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onFeedback(item, 'not_useful')}
+                  onClick={() => onFeedback(activeItem, 'not_useful')}
                   className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium border transition-colors ${
-                    item.rating === -1
+                    activeItem.rating === -1
                       ? 'bg-amber-600 text-white border-amber-600'
                       : 'border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
                   }`}
@@ -338,7 +376,7 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onFeedback(item, 'not_interested');
+                    onFeedback(activeItem, 'not_interested');
                     onClose();
                   }}
                   className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800"

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Edit3, Loader2, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type {
   AutoOrganizeResult,
@@ -11,7 +11,6 @@ import { apiRequest } from '../utils/api';
 import { ItemCard } from './ItemCard';
 
 interface CategoriesViewProps {
-  items: IntelItem[];
   sources: IntelSource[];
   categories: string[];
   categoryStats: Record<string, CategoryStats>;
@@ -24,8 +23,9 @@ interface CategoriesViewProps {
   onHide: (item: IntelItem) => void;
 }
 
+const CAT_PAGE_SIZE = 30;
+
 export const CategoriesView: React.FC<CategoriesViewProps> = ({
-  items,
   sources,
   categories,
   categoryStats,
@@ -40,6 +40,14 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<string>(categories[0] || 'AI/大模型');
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
   const [newTopic, setNewTopic] = useState('');
+
+  // Paginated category/topic items state
+  const [categoryItems, setCategoryItems] = useState<IntelItem[]>([]);
+  const [categoryItemsTotal, setCategoryItemsTotal] = useState(0);
+  const [categoryHasMore, setCategoryHasMore] = useState(false);
+  const [loadingCategoryItems, setLoadingCategoryItems] = useState(false);
+  const [loadingMoreCategoryItems, setLoadingMoreCategoryItems] = useState(false);
+  const categoryItemsLenRef = useRef(0);
 
   // Category CRUD State
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -60,32 +68,86 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
     ? selectedCategory
     : categories[0] || '其他';
 
+  useEffect(() => {
+    categoryItemsLenRef.current = categoryItems.length;
+  }, [categoryItems.length]);
+
+  const loadCategoryItems = useCallback(
+    async (append = false) => {
+      if (append) {
+        setLoadingMoreCategoryItems(true);
+      } else {
+        setLoadingCategoryItems(true);
+      }
+      try {
+        const offset = append ? categoryItemsLenRef.current : 0;
+        const params = new URLSearchParams({
+          view: 'all',
+          sort: 'score',
+          limit: String(CAT_PAGE_SIZE),
+          offset: String(offset),
+        });
+        if (selectedTopic) {
+          params.set('topic', selectedTopic);
+        } else {
+          params.set('category', effectiveSelectedCategory);
+        }
+        const res = await apiRequest<{
+          items: IntelItem[];
+          total?: number;
+          hasMore?: boolean;
+        }>(`/api/items?${params.toString()}`);
+
+        if (append) {
+          setCategoryItems((prev) => {
+            const seen = new Set(prev.map((p) => p.id));
+            const next = [...prev];
+            for (const it of res.items) {
+              if (!seen.has(it.id)) {
+                next.push(it);
+                seen.add(it.id);
+              }
+            }
+            return next;
+          });
+        } else {
+          setCategoryItems(res.items);
+        }
+        setCategoryItemsTotal(typeof res.total === 'number' ? res.total : res.items.length);
+        setCategoryHasMore(Boolean(res.hasMore));
+      } catch {
+        if (!append) {
+          setCategoryItems([]);
+          setCategoryItemsTotal(0);
+          setCategoryHasMore(false);
+        }
+      } finally {
+        if (append) {
+          setLoadingMoreCategoryItems(false);
+        } else {
+          setLoadingCategoryItems(false);
+        }
+      }
+    },
+    [selectedTopic, effectiveSelectedCategory]
+  );
+
+  useEffect(() => {
+    void loadCategoryItems(false);
+  }, [loadCategoryItems]);
+
   const catCards = categories.map((cat) => {
     const stat = categoryStats[cat];
     if (stat) {
       return { name: cat, total: stat.total, unread: stat.unread, sourceCount: stat.sourceCount };
     }
-    const matchingItems = items.filter((i) => !i.hidden && i.primaryCategory === cat);
     const matchingSources = sources.filter((s) => s.category === cat);
     return {
       name: cat,
-      total: matchingItems.length,
-      unread: matchingItems.filter((i) => !i.read).length,
+      total: 0,
+      unread: 0,
       sourceCount: matchingSources.length,
     };
-  });
-
-  const filteredItems = items.filter((i) => {
-    if (i.hidden) return false;
-    if (selectedTopic) {
-      const tl = selectedTopic.toLowerCase();
-      return (
-        i.topics.some((t) => t.toLowerCase().includes(tl)) ||
-        i.title.toLowerCase().includes(tl) ||
-        i.summary.toLowerCase().includes(tl)
-      );
-    }
-    return i.primaryCategory === effectiveSelectedCategory;
   });
 
   const handleAddCategory = async (e: React.FormEvent) => {
@@ -168,6 +230,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
       });
       setOrganizeResult(res.result);
       await onRefresh();
+      await loadCategoryItems(false);
     } catch (err) {
       setCategoryError(err instanceof Error ? err.message : 'AI 自动整理失败');
     } finally {
@@ -246,6 +309,9 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             <div className="font-medium">{organizeResult.summary}</div>
             <div className="text-[11px] opacity-80">
               执行引擎：{organizeResult.usedAi ? `LLM (${organizeResult.modelUsed})` : '本地启发式规则引擎'}
+              {typeof organizeResult.batchesProcessed === 'number' && organizeResult.batchesProcessed > 1
+                ? ` · 分 ${organizeResult.batchesProcessed} 批处理`
+                : ''}
             </div>
           </div>
         )}
@@ -482,7 +548,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
           <h3 className="text-sm font-semibold text-neutral-800 dark:text-neutral-200">
             {selectedTopic ? `主题追踪：${selectedTopic}` : `分类：${effectiveSelectedCategory}`}
             <span className="ml-2 text-xs font-normal text-neutral-500 tabular-nums">
-              （{filteredItems.length} 条）
+              （{categoryItemsTotal} 条{categoryItems.length < categoryItemsTotal ? `，已加载 ${categoryItems.length}` : ''}）
             </span>
           </h3>
           {selectedTopic && (
@@ -496,22 +562,55 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
           )}
         </div>
 
-        {filteredItems.length === 0 ? (
+        {loadingCategoryItems && categoryItems.length === 0 ? (
+          <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-8 text-center text-sm text-neutral-500 flex items-center justify-center gap-2">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            正在加载分类条目...
+          </div>
+        ) : categoryItems.length === 0 ? (
           <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-8 text-center text-sm text-neutral-500">
             该分类或主题下暂无条目。
           </div>
         ) : (
           <div className="space-y-3">
-            {filteredItems.map((item) => (
+            {categoryItems.map((item) => (
               <ItemCard
                 key={item.id}
                 item={item}
                 onOpen={onOpenItem}
-                onToggleRead={onToggleRead}
-                onToggleSave={onToggleSave}
-                onHide={onHide}
+                onToggleRead={(it) => {
+                  onToggleRead(it);
+                  setCategoryItems((prev) =>
+                    prev.map((curr) => (curr.id === it.id ? { ...curr, read: !curr.read } : curr))
+                  );
+                }}
+                onToggleSave={(it) => {
+                  onToggleSave(it);
+                  setCategoryItems((prev) =>
+                    prev.map((curr) => (curr.id === it.id ? { ...curr, saved: !curr.saved } : curr))
+                  );
+                }}
+                onHide={(it) => {
+                  onHide(it);
+                  setCategoryItems((prev) => prev.filter((curr) => curr.id !== it.id));
+                  setCategoryItemsTotal((t) => Math.max(0, t - 1));
+                }}
               />
             ))}
+
+            {categoryHasMore && (
+              <div className="pt-1 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => loadCategoryItems(true)}
+                  disabled={loadingMoreCategoryItems}
+                  className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#181B1F] px-5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-60 transition-colors"
+                >
+                  {loadingMoreCategoryItems && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  加载更多条目（剩余 {Math.max(0, categoryItemsTotal - categoryItems.length)} 条）
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>

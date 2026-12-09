@@ -9,7 +9,7 @@ import {
   parseOpmlFeedsDetailed,
   validateLlmBaseUrl,
 } from './src/core/llmConfig';
-import { applyFeedbackToProfile, rerankWithDiversity, type FeedbackSignal } from './src/core/ranking';
+import { applyFeedbackToProfile, type FeedbackSignal } from './src/core/ranking';
 import { searchIntelItems } from './src/core/search';
 import type {
   AppSettings,
@@ -19,7 +19,6 @@ import type {
   LlmProviderId,
   ProxyProtocol,
   RankingWeights,
-  UsageStats,
 } from './src/core/types';
 import { validateExternalFetchUrl } from './src/core/urlAndSanitize';
 import {
@@ -37,22 +36,25 @@ import {
   deleteCategory,
   getAppSettings,
   getCategories,
+  getCategoryStatsSql,
   getConnectorCredentialsStatus,
   getDb,
   getInterestProfile,
   getItemById,
-  getLlmUsageSummary,
   getPublicLlmConfig,
   getPublicNotificationConfig,
   getPublicProxyConfig,
   getRankingWeights,
+  getRelatedItemsSql,
   getSetting,
+  getWorkspaceStatsSql,
   insertSource,
   listAllItems,
   listDigests,
   listJobs,
   listSources,
   loadEmbeddingsMap,
+  queryItemsPaginated,
   renameCategory,
   resetToSeedData,
   saveConnectorSecrets,
@@ -278,7 +280,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ ok: true });
   });
 
-  // Items API
+  // Items API (SQL-paginated + date-bucketed + lightweight list projection)
   app.get('/api/items', requireAuth, (req, res) => {
     const view = String(req.query.view || 'inbox'); // inbox | must_read | saved | all
     const unreadOnly = req.query.unread === 'true';
@@ -286,54 +288,30 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     const sourceId = req.query.sourceId ? String(req.query.sourceId) : '';
     const topic = req.query.topic ? String(req.query.topic) : '';
     const sort = String(req.query.sort || 'score'); // score | latest
-    const q = req.query.q ? String(req.query.q).trim().toLowerCase() : '';
+    const q = req.query.q ? String(req.query.q).trim() : '';
+    const dateFilter = String(req.query.date || req.query.dateBucket || 'all').trim();
+    const tzOffsetRaw = req.query.tzOffset !== undefined ? Number(req.query.tzOffset) : undefined;
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+    const offsetRaw = req.query.offset !== undefined ? Number(req.query.offset) : 0;
 
     const settings = getAppSettings(db);
-    let items = listAllItems(db).filter((i) => !i.hidden);
+    const result = queryItemsPaginated(db, {
+      view,
+      unreadOnly,
+      category,
+      sourceId,
+      topic,
+      q,
+      dateFilter,
+      tzOffsetMinutes: Number.isFinite(tzOffsetRaw) ? tzOffsetRaw : undefined,
+      sort,
+      limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+      offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+      maxPerSourcePerDay: settings.maxPerSourcePerDay,
+      maxPerCluster: settings.maxPerCluster,
+    });
 
-    if (view === 'saved') {
-      items = items.filter((i) => i.saved);
-    } else if (view === 'inbox' || unreadOnly) {
-      items = items.filter((i) => !i.read);
-    }
-
-    if (category && category !== 'all') {
-      items = items.filter(
-        (i) => i.primaryCategory === category || i.categories.some((c) => c.name === category)
-      );
-    }
-    if (sourceId) {
-      items = items.filter((i) => i.sourceId === sourceId);
-    }
-    if (topic) {
-      const tl = topic.toLowerCase();
-      items = items.filter(
-        (i) =>
-          i.topics.some((t) => t.toLowerCase().includes(tl)) ||
-          i.title.toLowerCase().includes(tl) ||
-          i.summary.toLowerCase().includes(tl)
-      );
-    }
-    if (q) {
-      items = items.filter(
-        (i) =>
-          i.title.toLowerCase().includes(q) ||
-          i.summary.toLowerCase().includes(q) ||
-          i.topics.some((t) => t.toLowerCase().includes(q))
-      );
-    }
-
-    if (sort === 'latest') {
-      items.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
-    } else {
-      items = rerankWithDiversity(items, settings.maxPerSourcePerDay, settings.maxPerCluster);
-    }
-
-    if (view === 'must_read') {
-      items = items.slice(0, 5);
-    }
-
-    res.json({ items, total: items.length });
+    res.json(result);
   });
 
   app.get('/api/items/:id', requireAuth, (req, res) => {
@@ -342,14 +320,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       res.status(404).json({ error: '条目不存在' });
       return;
     }
-    const all = listAllItems(db).filter((i) => !i.hidden && i.id !== item.id);
-    const related = all
-      .filter(
-        (other) =>
-          other.primaryCategory === item.primaryCategory ||
-          other.topics.some((t) => item.topics.includes(t))
-      )
-      .slice(0, 3);
+    const related = getRelatedItemsSql(db, item, 3);
     res.json({ item, related });
   });
 
@@ -398,7 +369,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       );
       db.prepare(
         `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
-         topics = ?, entities = ?, why_recommended = ?, reading_time_min = ? WHERE id = ?`
+         topics = ?, entities = ?, why_recommended = ?, reading_time_min = ?,
+         ai_score = ?, ai_score_reason = ?, ai_enriched = ? WHERE id = ?`
       ).run(
         enriched.summary,
         JSON.stringify(enriched.keyPoints),
@@ -408,6 +380,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         JSON.stringify(enriched.entities),
         enriched.whyRecommended,
         enriched.readingTimeMin,
+        enriched.aiScore,
+        enriched.aiScoreReason,
+        enriched.usedAi ? 1 : 0,
         item.id
       );
 
@@ -728,8 +703,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   });
 
   app.post('/api/items/batch-enrich', requireAuth, async (req, res) => {
-    const limit = Number(req.body?.limit || 8);
-    const result = await batchEnrichItems(limit);
+    const limit = Number(req.body?.limit || 24);
+    const concurrency = Number(req.body?.concurrency || 4);
+    const includeRead = Boolean(req.body?.includeRead);
+    const forceAll = Boolean(req.body?.forceAll);
+    const allowFallback = Boolean(req.body?.allowFallback);
+    const result = await batchEnrichItems(limit, {
+      concurrency,
+      includeRead,
+      forceAll,
+      allowFallback,
+    });
     res.json(result);
   });
 
@@ -753,27 +737,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
 
   // Categories CRUD & AI Auto-Organization
   app.get('/api/categories', requireAuth, (_req, res) => {
-    const catList = getCategories(db);
-    const items = listAllItems(db).filter((i) => !i.hidden);
-    const sources = listSources(db);
-    const counts: Record<string, { total: number; unread: number; sourceCount: number }> = {};
-    for (const c of catList) {
-      counts[c] = { total: 0, unread: 0, sourceCount: 0 };
-    }
-    for (const it of items) {
-      if (!counts[it.primaryCategory]) {
-        counts[it.primaryCategory] = { total: 0, unread: 0, sourceCount: 0 };
-      }
-      counts[it.primaryCategory].total++;
-      if (!it.read) counts[it.primaryCategory].unread++;
-    }
-    for (const s of sources) {
-      if (!counts[s.category]) {
-        counts[s.category] = { total: 0, unread: 0, sourceCount: 0 };
-      }
-      counts[s.category].sourceCount++;
-    }
-    res.json({ categories: counts, list: catList });
+    res.json(getCategoryStatsSql(db));
   });
 
   app.post('/api/categories', requireAuth, (req, res) => {
@@ -842,7 +806,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
   app.post('/api/digests/generate', requireAuth, async (req, res) => {
     if (req.body?.enrichFirst) {
       try {
-        await batchEnrichItems(6);
+        await batchEnrichItems(16, { concurrency: 4 });
       } catch {
         // Proceed cleanly to digest synthesis
       }
@@ -930,32 +894,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ item: updatedItem, profile: nextProfile });
   });
 
-  // Stats & Jobs
+  // Stats & Jobs (SQL aggregate)
   app.get('/api/stats', requireAuth, (_req, res) => {
-    const items = listAllItems(db).filter((i) => !i.hidden);
-    const sources = listSources(db);
     const settings = getAppSettings(db);
-    const llm = getLlmUsageSummary(db);
-
-    const categoryCounts: Record<string, number> = {};
-    for (const it of items) {
-      categoryCounts[it.primaryCategory] = (categoryCounts[it.primaryCategory] ?? 0) + 1;
-    }
-
-    const stats: UsageStats = {
-      totalItems: items.length,
-      unreadCount: items.filter((i) => !i.read).length,
-      savedCount: items.filter((i) => i.saved).length,
-      mustReadCount: Math.min(5, items.filter((i) => !i.read).length),
-      dedupedClusters: items.reduce((acc, i) => acc + i.duplicateSources.length, 0),
-      activeSources: sources.filter((s) => s.enabled).length,
-      failingSources: sources.filter((s) => s.consecutiveFailures >= 3).length,
-      llmCallsToday: llm.callsToday,
-      llmTokensMonth: llm.tokensMonth,
-      llmCostMonthUsd: llm.costMonthUsd,
-      monthlyBudgetUsd: settings.monthlyBudgetUsd,
-      categoryCounts,
-    };
+    const stats = getWorkspaceStatsSql(db, settings.monthlyBudgetUsd);
     res.json({ stats });
   });
 

@@ -387,6 +387,40 @@ test('Proxy URL parser handles HTTP/HTTPS/SOCKS5/SOCKS4, auth credentials, valid
   assert.equal(shouldBypassProxy('api.corp.internal', bypassRules), true);
   assert.equal(shouldBypassProxy('hnrss.org', bypassRules), false);
 });
+import { computeDateBoundaries, formatDateGroupLabel, isExactDateFilter, toLocalDateKey } from './dateBuckets';
 
+test('dateBuckets computes local day keys, boundaries, and labels accurately across timezones', () => {
+  const nowMs = Date.parse('2026-12-09T02:30:00Z'); // UTC Dec 9 02:30 == UTC+8 Dec 9 10:30
+  const boundaries = computeDateBoundaries(nowMs, -480); // UTC+8 (-480 min)
+  assert.equal(boundaries.todayKey, '2026-12-09');
+  assert.equal(boundaries.yesterdayKey, '2026-12-08');
+  assert.equal(toLocalDateKey('2026-12-08T18:00:00Z', -480), '2026-12-09');
+  assert.equal(toLocalDateKey('2026-12-08T15:59:59Z', -480), '2026-12-08');
+  assert.equal(isExactDateFilter('2026-12-05'), true);
+  assert.equal(isExactDateFilter('today'), false);
+  assert.equal(formatDateGroupLabel('2026-12-09', boundaries.todayKey, boundaries.yesterdayKey), '今日 · 2026-12-09');
+  assert.equal(formatDateGroupLabel('2026-12-08', boundaries.todayKey, boundaries.yesterdayKey), '昨日 · 2026-12-08');
+});
 
-
+test('scoreIntelItem boosts items with high aiScore and penalizes low aiScore', () => {
+  const profile: InterestProfile = {
+    topicWeights: { 'AI/Agent': 0.8 },
+    sourceWeights: { 'Tech Blog': 0.7 },
+    negativeTopics: [],
+    trackedTopics: [],
+  };
+  const baseItem = {
+    publishedAt: '2026-12-09T01:00:00Z',
+    topics: ['Agent'],
+    primaryCategory: 'AI/大模型',
+    title: 'Benchmarking Agent Memory Stores',
+    sourceName: 'Tech Blog',
+    qualityScore: 0.75,
+    duplicateSources: [],
+    rating: null,
+  };
+  const nowMs = Date.parse('2026-12-09T02:00:00Z');
+  const highAi = scoreIntelItem({ ...baseItem, aiScore: 0.96, aiEnriched: true }, profile, DEFAULT_RANKING_WEIGHTS, { nowMs });
+  const lowAi = scoreIntelItem({ ...baseItem, aiScore: 0.15, aiEnriched: true }, profile, DEFAULT_RANKING_WEIGHTS, { nowMs });
+  assert.ok(highAi > lowAi + 0.08, `Expected highAi (${highAi}) to exceed lowAi (${lowAi}) substantially`);
+});

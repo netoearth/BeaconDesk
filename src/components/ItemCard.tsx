@@ -19,7 +19,7 @@ interface ItemCardProps {
   onHide: (item: IntelItem) => void;
 }
 
-export const ItemCard: React.FC<ItemCardProps> = ({
+const ItemCardComponent: React.FC<ItemCardProps> = ({
   item,
   isSelected = false,
   onOpen,
@@ -64,9 +64,19 @@ export const ItemCard: React.FC<ItemCardProps> = ({
             </>
           )}
         </div>
-        <span className="font-mono text-xs font-medium text-teal-800 dark:text-teal-300 tabular-nums shrink-0">
-          推荐分 {item.computedScore.toFixed(2)}
-        </span>
+        <div className="flex items-center gap-2 font-mono text-xs tabular-nums shrink-0">
+          {typeof item.aiScore === 'number' && (
+            <span
+              className="text-neutral-500 dark:text-neutral-400"
+              title={item.aiScoreReason || 'AI 信息质量评估'}
+            >
+              AI {item.aiScore.toFixed(2)}
+            </span>
+          )}
+          <span className="font-medium text-teal-800 dark:text-teal-300">
+            推荐分 {item.computedScore.toFixed(2)}
+          </span>
+        </div>
       </div>
 
       {/* Primary Title Action */}
@@ -178,3 +188,6 @@ export const ItemCard: React.FC<ItemCardProps> = ({
     </article>
   );
 };
+
+export const ItemCard = React.memo(ItemCardComponent);
+

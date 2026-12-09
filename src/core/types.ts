@@ -122,6 +122,9 @@ export interface IntelItem {
   clusterId: string;
   qualityScore: number;
   computedScore: number;
+  aiScore?: number;
+  aiScoreReason?: string;
+  aiEnriched?: boolean;
   status: 'new' | 'processing' | 'ready' | 'failed';
   duplicateSources: DuplicateSourceRef[];
   // User state
@@ -216,12 +219,32 @@ export interface DailyDigest {
   keyTrends?: DigestTrendCluster[];
   actionItems?: string[];
   editorNote?: string;
+  categoryHighlights?: Record<string, string>;
   mustRead: DigestItemRef[];
   quickBrowse: Record<string, DigestItemRef[]>;
   readLater: DigestItemRef[];
   categorySpotlight: Record<string, DigestItemRef>;
   totalProcessed: number;
   totalDeduped: number;
+}
+
+export type DateBucketFilter = 'all' | 'today' | 'yesterday' | 'week' | 'older' | (string & {});
+
+export interface DateDayCount {
+  date: string;
+  total: number;
+  unread: number;
+}
+
+export interface DateBucketSummary {
+  all: number;
+  today: number;
+  yesterday: number;
+  week: number;
+  older: number;
+  todayKey: string;
+  yesterdayKey: string;
+  days: DateDayCount[];
 }
 
 export interface CategoryStats {
@@ -237,6 +260,7 @@ export interface AutoOrganizeResult {
   itemsUpdated: number;
   newCategoriesCreated: string[];
   newTopicsAdded: string[];
+  batchesProcessed?: number;
   summary: string;
 }
 

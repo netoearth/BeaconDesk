@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { computeDateBoundaries, isExactDateFilter, toLocalDateKey } from '../core/dateBuckets';
 import { computeDeterministicEmbedding } from '../core/search';
+import { rerankWithDiversity } from '../core/ranking';
 import type {
   AppSettings,
+  CategoryStats,
   ConnectorCredentialsStatus,
   DailyDigest,
+  DateBucketFilter,
+  DateBucketSummary,
+  DateDayCount,
+  DuplicateSourceRef,
   EmbeddingMode,
   IntelItem,
   IntelSource,
@@ -17,6 +24,7 @@ import type {
   ProxyConfigPublic,
   ProxyProtocol,
   RankingWeights,
+  UsageStats,
 } from '../core/types';
 import { formatProxyDisplayUrl, parseProxyUrl } from '../core/urlAndSanitize';
 import { DEFAULT_CATEGORIES, LLM_PROVIDER_PRESETS, maskSecret } from '../core/llmConfig';
@@ -49,6 +57,11 @@ export function getDb(): DatabaseSync {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA cache_size = -32000;');
+  db.exec('PRAGMA temp_store = MEMORY;');
+  db.exec('PRAGMA mmap_size = 134217728;');
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA foreign_keys = ON;');
   initSchema(db);
   seedIfEmpty(db);
@@ -120,6 +133,9 @@ function initSchema(db: DatabaseSync): void {
       cluster_id TEXT NOT NULL,
       quality_score REAL NOT NULL DEFAULT 0.75,
       computed_score REAL NOT NULL DEFAULT 0.75,
+      ai_score REAL,
+      ai_score_reason TEXT NOT NULL DEFAULT '',
+      ai_enriched INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'ready',
       duplicate_sources TEXT NOT NULL DEFAULT '[]',
       UNIQUE (source_id, external_id)
@@ -129,6 +145,9 @@ function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_items_score ON items (computed_score DESC);
     CREATE INDEX IF NOT EXISTS idx_items_cluster ON items (cluster_id);
     CREATE INDEX IF NOT EXISTS idx_items_canonical ON items (canonical_url);
+    CREATE INDEX IF NOT EXISTS idx_items_cat_pub ON items (primary_category, published_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_items_src_pub ON items (source_id, published_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_items_hash ON items (content_hash);
 
     CREATE TABLE IF NOT EXISTS user_item_state (
       item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
@@ -184,7 +203,23 @@ function initSchema(db: DatabaseSync): void {
       cost_usd REAL NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE INDEX IF NOT EXISTS idx_user_state_flags ON user_item_state (hidden, read, saved, item_id);
   `);
+
+  // Safe idempotent column migrations for existing SQLite databases
+  const cols = db.prepare('PRAGMA table_info(items)').all() as Array<{ name: string }>;
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has('ai_score')) {
+    db.exec('ALTER TABLE items ADD COLUMN ai_score REAL;');
+  }
+  if (!colNames.has('ai_score_reason')) {
+    db.exec("ALTER TABLE items ADD COLUMN ai_score_reason TEXT NOT NULL DEFAULT '';");
+  }
+  if (!colNames.has('ai_enriched')) {
+    db.exec('ALTER TABLE items ADD COLUMN ai_enriched INTEGER NOT NULL DEFAULT 0;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_items_enriched_pub ON items (ai_enriched, published_at DESC);');
 }
 
 function seedIfEmpty(db: DatabaseSync): void {
@@ -462,8 +497,9 @@ export function insertItem(db: DatabaseSync, it: IntelItem): void {
       title, author, published_at, fetched_at, language, content_type,
       raw_content, clean_content, summary, key_points, categories, primary_category,
       topics, entities, why_recommended, reading_time_min, content_hash, simhash,
-      cluster_id, quality_score, computed_score, status, duplicate_sources
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      cluster_id, quality_score, computed_score, ai_score, ai_score_reason, ai_enriched,
+      status, duplicate_sources
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     it.id,
     it.sourceId,
@@ -493,6 +529,9 @@ export function insertItem(db: DatabaseSync, it: IntelItem): void {
     it.clusterId,
     it.qualityScore,
     it.computedScore,
+    typeof it.aiScore === 'number' ? it.aiScore : null,
+    it.aiScoreReason ?? '',
+    it.aiEnriched ? 1 : 0,
     it.status,
     JSON.stringify(it.duplicateSources)
   );
@@ -511,6 +550,16 @@ export function insertItem(db: DatabaseSync, it: IntelItem): void {
     new Date().toISOString()
   );
 }
+
+const ITEM_METADATA_SELECT_COLS = `
+  i.id, i.source_id, i.source_name, i.source_type, i.external_id, i.url, i.canonical_url,
+  i.title, i.author, i.published_at, i.fetched_at, i.language, i.content_type,
+  '' AS raw_content, '' AS clean_content,
+  i.summary, i.key_points, i.categories, i.primary_category, i.topics, i.entities,
+  i.why_recommended, i.reading_time_min, i.content_hash, i.simhash, i.cluster_id,
+  i.quality_score, i.computed_score, i.ai_score, i.ai_score_reason, i.ai_enriched,
+  i.status, i.duplicate_sources
+`;
 
 function rowToItem(r: Record<string, unknown>): IntelItem {
   return {
@@ -542,6 +591,9 @@ function rowToItem(r: Record<string, unknown>): IntelItem {
     clusterId: String(r.cluster_id),
     qualityScore: Number(r.quality_score || 0.75),
     computedScore: Number(r.computed_score || 0.75),
+    aiScore: r.ai_score === null || r.ai_score === undefined ? undefined : Number(r.ai_score),
+    aiScoreReason: r.ai_score_reason ? String(r.ai_score_reason) : undefined,
+    aiEnriched: Boolean(r.ai_enriched),
     status: String(r.status || 'ready') as IntelItem['status'],
     duplicateSources: JSON.parse(String(r.duplicate_sources || '[]')),
     read: Boolean(r.read),
@@ -564,6 +616,433 @@ export function listAllItems(db: DatabaseSync): IntelItem[] {
     )
     .all() as Array<Record<string, unknown>>;
   return rows.map(rowToItem);
+}
+
+/**
+ * Lightweight list without multi-KB raw_content / clean_content columns for fast scoring,
+ * digest selection, and category operations.
+ */
+export function listItemMetadata(db: DatabaseSync, limit?: number): IntelItem[] {
+  const sql = `
+    SELECT ${ITEM_METADATA_SELECT_COLS},
+           COALESCE(u.read, 0) AS read, COALESCE(u.saved, 0) AS saved,
+           COALESCE(u.hidden, 0) AS hidden, u.rating, COALESCE(u.note, '') AS note, u.read_at
+    FROM items i
+    LEFT JOIN user_item_state u ON u.item_id = i.id
+    ORDER BY i.computed_score DESC, i.published_at DESC
+    ${typeof limit === 'number' && limit > 0 ? 'LIMIT ?' : ''}
+  `;
+  const rows = (
+    typeof limit === 'number' && limit > 0
+      ? db.prepare(sql).all(limit)
+      : db.prepare(sql).all()
+  ) as Array<Record<string, unknown>>;
+  return rows.map(rowToItem);
+}
+
+export interface DedupCandidateRow {
+  id: string;
+  sourceId: string;
+  externalId: string;
+  canonicalUrl: string;
+  title: string;
+  contentHash: string;
+  simhash: string;
+  clusterId: string;
+  duplicateSources: DuplicateSourceRef[];
+  read: boolean;
+  topics: string[];
+}
+
+export function listDedupCandidates(db: DatabaseSync): DedupCandidateRow[] {
+  const rows = db
+    .prepare(
+      `SELECT i.id, i.source_id, i.external_id, i.canonical_url, i.title,
+              i.content_hash, i.simhash, i.cluster_id, i.duplicate_sources, i.topics,
+              COALESCE(u.read, 0) AS read
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id`
+    )
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    sourceId: String(r.source_id),
+    externalId: String(r.external_id),
+    canonicalUrl: String(r.canonical_url),
+    title: String(r.title),
+    contentHash: String(r.content_hash || ''),
+    simhash: String(r.simhash || ''),
+    clusterId: String(r.cluster_id),
+    duplicateSources: JSON.parse(String(r.duplicate_sources || '[]')),
+    topics: JSON.parse(String(r.topics || '[]')),
+    read: Boolean(r.read),
+  }));
+}
+
+export function batchUpdateItemScores(
+  db: DatabaseSync,
+  updates: Array<{ id: string; score: number }>
+): void {
+  if (updates.length === 0) return;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const stmt = db.prepare('UPDATE items SET computed_score = ? WHERE id = ?');
+    for (const u of updates) {
+      stmt.run(u.score, u.id);
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export interface ItemsQueryOptions {
+  view?: 'inbox' | 'must_read' | 'saved' | 'all' | string;
+  unreadOnly?: boolean;
+  category?: string;
+  sourceId?: string;
+  topic?: string;
+  q?: string;
+  dateFilter?: DateBucketFilter;
+  tzOffsetMinutes?: number;
+  sort?: 'score' | 'latest' | string;
+  limit?: number;
+  offset?: number;
+  maxPerSourcePerDay?: number;
+  maxPerCluster?: number;
+  nowMs?: number;
+}
+
+export function queryItemsPaginated(
+  db: DatabaseSync,
+  options: ItemsQueryOptions = {}
+): {
+  items: IntelItem[];
+  total: number;
+  hasMore: boolean;
+  dateBuckets: DateBucketSummary;
+} {
+  const view = options.view || 'inbox';
+  const sort = options.sort === 'latest' ? 'latest' : 'score';
+  const dateFilter = (options.dateFilter || 'all').trim() || 'all';
+  const tzOffset =
+    typeof options.tzOffsetMinutes === 'number' && Number.isFinite(options.tzOffsetMinutes)
+      ? options.tzOffsetMinutes
+      : new Date().getTimezoneOffset();
+  const boundaries = computeDateBoundaries(options.nowMs ?? Date.now(), tzOffset);
+
+  const whereClauses: string[] = ['COALESCE(u.hidden, 0) = 0'];
+  const params: Array<string | number> = [];
+
+  if (view === 'saved') {
+    whereClauses.push('COALESCE(u.saved, 0) = 1');
+  } else if (view === 'inbox' || options.unreadOnly) {
+    whereClauses.push('COALESCE(u.read, 0) = 0');
+  }
+
+  if (options.category && options.category !== 'all') {
+    whereClauses.push('(i.primary_category = ? OR i.categories LIKE ?)');
+    params.push(options.category, `%"${options.category}"%`);
+  }
+
+  if (options.sourceId) {
+    whereClauses.push('i.source_id = ?');
+    params.push(options.sourceId);
+  }
+
+  if (options.topic && options.topic.trim()) {
+    const tl = `%${options.topic.trim().toLowerCase()}%`;
+    whereClauses.push('(LOWER(i.topics) LIKE ? OR LOWER(i.title) LIKE ? OR LOWER(i.summary) LIKE ?)');
+    params.push(tl, tl, tl);
+  }
+
+  if (options.q && options.q.trim()) {
+    const ql = `%${options.q.trim().toLowerCase()}%`;
+    whereClauses.push('(LOWER(i.title) LIKE ? OR LOWER(i.summary) LIKE ? OR LOWER(i.topics) LIKE ?)');
+    params.push(ql, ql, ql);
+  }
+
+  const baseWhere = whereClauses.join(' AND ');
+
+  // 1. Scan only (published_at, read) for rows matching base filters to build fast date buckets
+  const timelineRows = db
+    .prepare(
+      `SELECT i.published_at, COALESCE(u.read, 0) AS read
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE ${baseWhere}`
+    )
+    .all(...params) as Array<{ published_at: string; read: number }>;
+
+  let todayCount = 0;
+  let yesterdayCount = 0;
+  let weekCount = 0;
+  let olderCount = 0;
+  const dayMap = new Map<string, { total: number; unread: number }>();
+
+  for (const r of timelineRows) {
+    const pubIso = r.published_at;
+    const key = toLocalDateKey(pubIso, tzOffset);
+    const existing = dayMap.get(key) || { total: 0, unread: 0 };
+    existing.total++;
+    if (!r.read) existing.unread++;
+    dayMap.set(key, existing);
+
+    if (pubIso >= boundaries.todayStartIso && pubIso < boundaries.todayEndIso) {
+      todayCount++;
+    } else if (pubIso >= boundaries.yesterdayStartIso && pubIso < boundaries.todayStartIso) {
+      yesterdayCount++;
+    }
+
+    if (pubIso >= boundaries.weekStartIso) {
+      weekCount++;
+    } else {
+      olderCount++;
+    }
+  }
+
+  const days: DateDayCount[] = [...dayMap.entries()]
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 30)
+    .map(([date, c]) => ({ date, total: c.total, unread: c.unread }));
+
+  const dateBuckets: DateBucketSummary = {
+    all: timelineRows.length,
+    today: todayCount,
+    yesterday: yesterdayCount,
+    week: weekCount,
+    older: olderCount,
+    todayKey: boundaries.todayKey,
+    yesterdayKey: boundaries.yesterdayKey,
+    days,
+  };
+
+  // 2. Apply dateFilter clause
+  const dateWhereClauses = [...whereClauses];
+  const dateParams = [...params];
+
+  if (dateFilter === 'today') {
+    dateWhereClauses.push('i.published_at >= ? AND i.published_at < ?');
+    dateParams.push(boundaries.todayStartIso, boundaries.todayEndIso);
+  } else if (dateFilter === 'yesterday') {
+    dateWhereClauses.push('i.published_at >= ? AND i.published_at < ?');
+    dateParams.push(boundaries.yesterdayStartIso, boundaries.todayStartIso);
+  } else if (dateFilter === 'week') {
+    dateWhereClauses.push('i.published_at >= ?');
+    dateParams.push(boundaries.weekStartIso);
+  } else if (dateFilter === 'older') {
+    dateWhereClauses.push('i.published_at < ?');
+    dateParams.push(boundaries.weekStartIso);
+  } else if (isExactDateFilter(dateFilter)) {
+    const [yy, mm, dd] = dateFilter.split('-').map(Number);
+    const startMs = Date.UTC(yy, mm - 1, dd, 0, 0, 0, 0) + tzOffset * 60_000;
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(startMs + 24 * 60 * 60 * 1000).toISOString();
+    dateWhereClauses.push('i.published_at >= ? AND i.published_at < ?');
+    dateParams.push(startIso, endIso);
+  }
+
+  const fullWhere = dateWhereClauses.join(' AND ');
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE ${fullWhere}`
+    )
+    .get(...dateParams) as { cnt: number };
+  const total = view === 'must_read' ? Math.min(5, countRow.cnt) : countRow.cnt;
+
+  const limit =
+    view === 'must_read'
+      ? 5
+      : typeof options.limit === 'number' && options.limit > 0
+        ? Math.min(250, Math.round(options.limit))
+        : 200;
+  const offset =
+    view === 'must_read'
+      ? 0
+      : typeof options.offset === 'number' && options.offset >= 0
+        ? Math.round(options.offset)
+        : 0;
+
+  if (sort === 'latest') {
+    const rows = db
+      .prepare(
+        `SELECT ${ITEM_METADATA_SELECT_COLS},
+                COALESCE(u.read, 0) AS read, COALESCE(u.saved, 0) AS saved,
+                COALESCE(u.hidden, 0) AS hidden, u.rating, COALESCE(u.note, '') AS note, u.read_at
+         FROM items i
+         LEFT JOIN user_item_state u ON u.item_id = i.id
+         WHERE ${fullWhere}
+         ORDER BY i.published_at DESC, i.computed_score DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...dateParams, limit, offset) as Array<Record<string, unknown>>;
+    const items = rows.map(rowToItem);
+    return { items, total, hasMore: offset + items.length < total, dateBuckets };
+  }
+
+  // Score-ordered with MMR diversity: hydrate bounded top window for fast response even with thousands of items
+  const windowLimit = Math.max(limit + offset, 400);
+  const candidateRows = db
+    .prepare(
+      `SELECT ${ITEM_METADATA_SELECT_COLS},
+              COALESCE(u.read, 0) AS read, COALESCE(u.saved, 0) AS saved,
+              COALESCE(u.hidden, 0) AS hidden, u.rating, COALESCE(u.note, '') AS note, u.read_at
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE ${fullWhere}
+       ORDER BY i.computed_score DESC, i.published_at DESC
+       LIMIT ?`
+    )
+    .all(...dateParams, windowLimit) as Array<Record<string, unknown>>;
+
+  const reranked = rerankWithDiversity(
+    candidateRows.map(rowToItem),
+    options.maxPerSourcePerDay ?? 5,
+    options.maxPerCluster ?? 2
+  );
+  const paged = reranked.slice(offset, offset + limit);
+  return {
+    items: paged,
+    total,
+    hasMore: offset + paged.length < total,
+    dateBuckets,
+  };
+}
+
+export function getRelatedItemsSql(db: DatabaseSync, item: IntelItem, limit = 3): IntelItem[] {
+  const rows = db
+    .prepare(
+      `SELECT ${ITEM_METADATA_SELECT_COLS},
+              COALESCE(u.read, 0) AS read, COALESCE(u.saved, 0) AS saved,
+              COALESCE(u.hidden, 0) AS hidden, u.rating, COALESCE(u.note, '') AS note, u.read_at
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE COALESCE(u.hidden, 0) = 0
+         AND i.id != ?
+         AND i.primary_category = ?
+       ORDER BY i.computed_score DESC, i.published_at DESC
+       LIMIT ?`
+    )
+    .all(item.id, item.primaryCategory, limit) as Array<Record<string, unknown>>;
+  return rows.map(rowToItem);
+}
+
+export function getWorkspaceStatsSql(db: DatabaseSync, monthlyBudgetUsd: number): UsageStats {
+  const itemAgg = db
+    .prepare(
+      `SELECT COUNT(*) AS total_items,
+              SUM(CASE WHEN COALESCE(u.read, 0) = 0 THEN 1 ELSE 0 END) AS unread_count,
+              SUM(CASE WHEN COALESCE(u.saved, 0) = 1 THEN 1 ELSE 0 END) AS saved_count
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE COALESCE(u.hidden, 0) = 0`
+    )
+    .get() as { total_items: number; unread_count: number | null; saved_count: number | null };
+
+  const dupRows = db
+    .prepare(
+      `SELECT i.duplicate_sources
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE COALESCE(u.hidden, 0) = 0 AND i.duplicate_sources != '[]'`
+    )
+    .all() as Array<{ duplicate_sources: string }>;
+  let dedupedClusters = 0;
+  for (const r of dupRows) {
+    try {
+      const arr = JSON.parse(r.duplicate_sources) as unknown[];
+      dedupedClusters += Array.isArray(arr) ? arr.length : 0;
+    } catch {
+      // ignore
+    }
+  }
+
+  const catRows = db
+    .prepare(
+      `SELECT i.primary_category, COUNT(*) AS cnt
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE COALESCE(u.hidden, 0) = 0
+       GROUP BY i.primary_category`
+    )
+    .all() as Array<{ primary_category: string; cnt: number }>;
+  const categoryCounts: Record<string, number> = {};
+  for (const r of catRows) {
+    categoryCounts[r.primary_category] = r.cnt;
+  }
+
+  const srcAgg = db
+    .prepare(
+      `SELECT SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active_sources,
+              SUM(CASE WHEN consecutive_failures >= 3 THEN 1 ELSE 0 END) AS failing_sources
+       FROM sources`
+    )
+    .get() as { active_sources: number | null; failing_sources: number | null };
+
+  const llm = getLlmUsageSummary(db);
+  const unreadCount = itemAgg.unread_count ?? 0;
+
+  return {
+    totalItems: itemAgg.total_items ?? 0,
+    unreadCount,
+    savedCount: itemAgg.saved_count ?? 0,
+    mustReadCount: Math.min(5, unreadCount),
+    dedupedClusters,
+    activeSources: srcAgg.active_sources ?? 0,
+    failingSources: srcAgg.failing_sources ?? 0,
+    llmCallsToday: llm.callsToday,
+    llmTokensMonth: llm.tokensMonth,
+    llmCostMonthUsd: llm.costMonthUsd,
+    monthlyBudgetUsd,
+    categoryCounts,
+  };
+}
+
+export function getCategoryStatsSql(db: DatabaseSync): {
+  categories: Record<string, CategoryStats>;
+  list: string[];
+} {
+  const list = getCategories(db);
+  const counts: Record<string, CategoryStats> = {};
+  for (const c of list) {
+    counts[c] = { total: 0, unread: 0, sourceCount: 0 };
+  }
+
+  const itemAgg = db
+    .prepare(
+      `SELECT i.primary_category,
+              COUNT(*) AS total,
+              SUM(CASE WHEN COALESCE(u.read, 0) = 0 THEN 1 ELSE 0 END) AS unread
+       FROM items i
+       LEFT JOIN user_item_state u ON u.item_id = i.id
+       WHERE COALESCE(u.hidden, 0) = 0
+       GROUP BY i.primary_category`
+    )
+    .all() as Array<{ primary_category: string; total: number; unread: number | null }>;
+
+  for (const r of itemAgg) {
+    if (!counts[r.primary_category]) {
+      counts[r.primary_category] = { total: 0, unread: 0, sourceCount: 0 };
+    }
+    counts[r.primary_category].total = r.total;
+    counts[r.primary_category].unread = r.unread ?? 0;
+  }
+
+  const srcAgg = db
+    .prepare('SELECT category, COUNT(*) AS cnt FROM sources GROUP BY category')
+    .all() as Array<{ category: string; cnt: number }>;
+  for (const r of srcAgg) {
+    if (!counts[r.category]) {
+      counts[r.category] = { total: 0, unread: 0, sourceCount: 0 };
+    }
+    counts[r.category].sourceCount = r.cnt;
+  }
+
+  return { categories: counts, list };
 }
 
 export function getItemById(db: DatabaseSync, id: string): IntelItem | null {

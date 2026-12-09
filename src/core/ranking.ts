@@ -82,6 +82,29 @@ export function detectClickbaitScore(title: string): number {
   return Math.min(1, hits * 0.45 + exclamations * 0.3);
 }
 
+export function computeContentSignalScore(
+  item: Pick<IntelItem, 'qualityScore' | 'aiScore' | 'aiEnriched'> &
+    Partial<Pick<IntelItem, 'readingTimeMin' | 'keyPoints' | 'entities' | 'duplicateSources'>>
+): number {
+  const baseSource = Math.max(0, Math.min(1, item.qualityScore || 0.7));
+  if (typeof item.aiScore === 'number' && Number.isFinite(item.aiScore)) {
+    const clampedAi = Math.max(0.05, Math.min(1, item.aiScore));
+    return 0.52 * baseSource + 0.48 * clampedAi;
+  }
+
+  let depthBonus = 0;
+  if (typeof item.readingTimeMin === 'number' && item.readingTimeMin >= 4) {
+    depthBonus += 0.04;
+  }
+  if (Array.isArray(item.keyPoints) && item.keyPoints.length >= 3) {
+    depthBonus += 0.03;
+  }
+  if (Array.isArray(item.duplicateSources) && item.duplicateSources.length > 0) {
+    depthBonus += Math.min(0.06, item.duplicateSources.length * 0.02);
+  }
+  return Math.max(0, Math.min(1, baseSource + depthBonus));
+}
+
 export function scoreIntelItem(
   item: Pick<
     IntelItem,
@@ -93,14 +116,15 @@ export function scoreIntelItem(
     | 'qualityScore'
     | 'duplicateSources'
     | 'rating'
-  >,
+  > &
+    Partial<Pick<IntelItem, 'aiScore' | 'aiEnriched' | 'readingTimeMin' | 'keyPoints' | 'entities'>>,
   profile: InterestProfile,
   weights: RankingWeights = DEFAULT_RANKING_WEIGHTS,
   options?: { readTopicSet?: Set<string>; clusterSeenCount?: number; nowMs?: number }
 ): number {
   const recency = computeRecencyScore(item.publishedAt, options?.nowMs);
   const topicMatch = computeTopicMatchScore(item, profile);
-  const sourceQuality = Math.max(0, Math.min(1, item.qualityScore || 0.7));
+  const sourceQuality = computeContentSignalScore(item);
 
   // Novelty decreases if the user already read many items on the exact same topics
   const readTopics = options?.readTopicSet;
@@ -111,7 +135,11 @@ export function scoreIntelItem(
   }
 
   const userAffinity = profile.sourceWeights[item.sourceName] ?? 0.6;
-  const engagementPred = item.rating === 1 ? 0.95 : item.rating === -1 ? 0.15 : 0.6;
+  const aiBoost =
+    typeof item.aiScore === 'number' && Number.isFinite(item.aiScore)
+      ? Math.max(0.1, Math.min(0.95, item.aiScore))
+      : 0.6;
+  const engagementPred = item.rating === 1 ? 0.95 : item.rating === -1 ? 0.15 : aiBoost;
   const duplication = Math.min(1, (options?.clusterSeenCount ?? 0) * 0.4 + item.duplicateSources.length * 0.1);
   const clickbait = detectClickbaitScore(item.title);
 

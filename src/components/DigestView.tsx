@@ -282,8 +282,15 @@ export const DigestView: React.FC<DigestViewProps> = ({
                   key={cat}
                   className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-4 space-y-2.5"
                 >
-                  <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200 pb-2 border-b border-neutral-100 dark:border-neutral-800">
-                    {cat}（{list.length}）
+                  <div className="pb-2 border-b border-neutral-100 dark:border-neutral-800 space-y-1">
+                    <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                      {cat}（{list.length}）
+                    </div>
+                    {active.categoryHighlights?.[cat] && (
+                      <p className="text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                        {active.categoryHighlights[cat]}
+                      </p>
+                    )}
                   </div>
                   <ul className="space-y-2">
                     {list.map((it) => (

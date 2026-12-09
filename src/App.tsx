@@ -22,6 +22,8 @@ import type {
   CategoryStats,
   ConnectorCredentialsStatus,
   DailyDigest,
+  DateBucketFilter,
+  DateBucketSummary,
   IntelItem,
   IntelSource,
   InterestProfile,
@@ -58,6 +60,8 @@ const SECTION_TITLES: Record<NavSection, string> = {
   settings: '系统设置',
 };
 
+const PAGE_SIZE = 30;
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
@@ -77,6 +81,7 @@ export default function App() {
   const [inboxTab, setInboxTab] = useState<InboxTab>('inbox');
   const [sortMode, setSortMode] = useState<'score' | 'latest'>('score');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState<DateBucketFilter>('all');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [readerItem, setReaderItem] = useState<IntelItem | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -84,7 +89,10 @@ export default function App() {
 
   // Data state
   const [items, setItems] = useState<IntelItem[]>([]);
-  const [allItemsCache, setAllItemsCache] = useState<IntelItem[]>([]);
+  const [itemsTotal, setItemsTotal] = useState(0);
+  const [hasMoreItems, setHasMoreItems] = useState(false);
+  const [loadingMoreItems, setLoadingMoreItems] = useState(false);
+  const [dateBuckets, setDateBuckets] = useState<DateBucketSummary | null>(null);
   const [sources, setSources] = useState<IntelSource[]>([]);
   const [digests, setDigests] = useState<DailyDigest[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
@@ -110,6 +118,7 @@ export default function App() {
 
   const gPressedAt = useRef<number>(0);
   const lastLiveRefreshAt = useRef<number>(0);
+  const loadedItemsCountRef = useRef<number>(0);
 
   // Apply light/dark class on <html>
   useEffect(() => {
@@ -122,6 +131,10 @@ export default function App() {
     localStorage.setItem('beacon_theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    loadedItemsCountRef.current = items.length;
+  }, [items.length]);
+
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     setTimeout(() => {
@@ -129,28 +142,68 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const loadInboxItems = useCallback(async () => {
-    setLoadingItems(true);
-    setItemsError(null);
-    try {
-      const params = new URLSearchParams({
-        view: inboxTab,
-        sort: sortMode,
-        category: selectedCategory,
-      });
-      const res = await apiRequest<{ items: IntelItem[] }>(`/api/items?${params.toString()}`);
-      setItems(res.items);
-    } catch (err) {
-      setItemsError(err instanceof Error ? err.message : '加载情报流失败');
-    } finally {
-      setLoadingItems(false);
-    }
-  }, [inboxTab, sortMode, selectedCategory]);
+  const loadInboxItems = useCallback(
+    async (append = false) => {
+      if (append) {
+        setLoadingMoreItems(true);
+      } else {
+        setLoadingItems(true);
+      }
+      setItemsError(null);
+      try {
+        const offset = append ? loadedItemsCountRef.current : 0;
+        const params = new URLSearchParams({
+          view: inboxTab,
+          sort: sortMode,
+          category: selectedCategory,
+          date: dateFilter,
+          tzOffset: String(new Date().getTimezoneOffset()),
+          limit: String(PAGE_SIZE),
+          offset: String(offset),
+        });
+        const res = await apiRequest<{
+          items: IntelItem[];
+          total?: number;
+          hasMore?: boolean;
+          dateBuckets?: DateBucketSummary;
+        }>(`/api/items?${params.toString()}`);
+
+        if (append) {
+          setItems((prev) => {
+            const seen = new Set(prev.map((p) => p.id));
+            const next = [...prev];
+            for (const it of res.items) {
+              if (!seen.has(it.id)) {
+                next.push(it);
+                seen.add(it.id);
+              }
+            }
+            return next;
+          });
+        } else {
+          setItems(res.items);
+        }
+        setItemsTotal(typeof res.total === 'number' ? res.total : res.items.length);
+        setHasMoreItems(Boolean(res.hasMore));
+        if (res.dateBuckets) {
+          setDateBuckets(res.dateBuckets);
+        }
+      } catch (err) {
+        setItemsError(err instanceof Error ? err.message : '加载情报流失败');
+      } finally {
+        if (append) {
+          setLoadingMoreItems(false);
+        } else {
+          setLoadingItems(false);
+        }
+      }
+    },
+    [inboxTab, sortMode, selectedCategory, dateFilter]
+  );
 
   const loadWorkspaceMeta = useCallback(async () => {
     try {
-      const [allRes, srcRes, catRes, digRes, jobRes, statRes, setRes] = await Promise.all([
-        apiRequest<{ items: IntelItem[] }>('/api/items?view=all'),
+      const [srcRes, catRes, digRes, jobRes, statRes, setRes] = await Promise.all([
         apiRequest<{ sources: IntelSource[] }>('/api/sources'),
         apiRequest<{ categories: Record<string, CategoryStats>; list?: string[] }>('/api/categories'),
         apiRequest<{ digests: DailyDigest[] }>('/api/digests'),
@@ -167,7 +220,6 @@ export default function App() {
           scheduler: SchedulerStatus;
         }>('/api/settings'),
       ]);
-      setAllItemsCache(allRes.items);
       setSources(srcRes.sources);
       if (Array.isArray(catRes.list) && catRes.list.length > 0) {
         setManagedCategories(catRes.list);
@@ -190,7 +242,7 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadInboxItems(), loadWorkspaceMeta()]);
+    await Promise.all([loadInboxItems(false), loadWorkspaceMeta()]);
   }, [loadInboxItems, loadWorkspaceMeta]);
 
   // Initial auth & data load + resume any active sync run status
@@ -229,16 +281,19 @@ export default function App() {
     (updated: IntelItem) => {
       setItems((prev) => {
         const mapped = prev.map((it) => (it.id === updated.id ? updated : it));
-        if (updated.hidden) return mapped.filter((it) => it.id !== updated.id);
-        if (inboxTab === 'inbox' && updated.read) {
-          return mapped.filter((it) => it.id !== updated.id);
+        let filtered = mapped;
+        if (updated.hidden) {
+          filtered = mapped.filter((it) => it.id !== updated.id);
+        } else if (inboxTab === 'inbox' && updated.read) {
+          filtered = mapped.filter((it) => it.id !== updated.id);
+        } else if (inboxTab === 'saved' && !updated.saved) {
+          filtered = mapped.filter((it) => it.id !== updated.id);
         }
-        if (inboxTab === 'saved' && !updated.saved) {
-          return mapped.filter((it) => it.id !== updated.id);
+        if (filtered.length < prev.length) {
+          setItemsTotal((t) => Math.max(0, t - (prev.length - filtered.length)));
         }
-        return mapped;
+        return filtered;
       });
-      setAllItemsCache((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
       setReaderItem((curr) => (curr?.id === updated.id ? updated : curr));
       loadWorkspaceMeta();
     },
@@ -475,14 +530,14 @@ export default function App() {
 
   const categoriesList = useMemo(() => {
     const set = new Set<string>(managedCategories.length > 0 ? managedCategories : DEFAULT_CATEGORIES);
-    for (const it of allItemsCache) {
-      if (it.primaryCategory) set.add(it.primaryCategory);
+    for (const cat of Object.keys(categoryStats)) {
+      if (cat) set.add(cat);
     }
     for (const s of sources) {
       if (s.category) set.add(s.category);
     }
     return [...set];
-  }, [managedCategories, allItemsCache, sources]);
+  }, [managedCategories, categoryStats, sources]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -755,6 +810,13 @@ export default function App() {
           {section === 'inbox' && (
             <InboxView
               items={items}
+              totalCount={itemsTotal}
+              hasMore={hasMoreItems}
+              loadingMore={loadingMoreItems}
+              dateBuckets={dateBuckets}
+              dateFilter={dateFilter}
+              onDateFilterChange={setDateFilter}
+              onLoadMore={() => loadInboxItems(true)}
               loading={loadingItems}
               error={itemsError}
               activeTab={inboxTab}
@@ -772,14 +834,13 @@ export default function App() {
               onToggleRead={handleToggleRead}
               onToggleSave={handleToggleSave}
               onHide={handleHideItem}
-              onRetry={loadInboxItems}
+              onRetry={() => loadInboxItems(false)}
               onGoToSources={() => setSection('sources')}
             />
           )}
 
           {section === 'categories' && interestProfile && (
             <CategoriesView
-              items={allItemsCache}
               sources={sources}
               categories={categoriesList}
               categoryStats={categoryStats}
@@ -828,8 +889,14 @@ export default function App() {
               digests={digests}
               onRefresh={refreshAll}
               onOpenItemById={(itemId) => {
-                const found = allItemsCache.find((it) => it.id === itemId);
-                if (found) setReaderItem(found);
+                const found = items.find((it) => it.id === itemId);
+                if (found) {
+                  setReaderItem(found);
+                  return;
+                }
+                apiRequest<{ item: IntelItem }>(`/api/items/${itemId}`)
+                  .then((res) => setReaderItem(res.item))
+                  .catch(() => showToast('未找到该条目'));
               }}
             />
           )}

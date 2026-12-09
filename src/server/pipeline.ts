@@ -11,17 +11,21 @@ import { enrichItemContent, generateEmbedding, synthesizeDigestSummary } from '.
 import { fetchFromConnector, previewConnectorFetch } from './connectors';
 import { formatNetworkError } from './proxy';
 import {
+  batchUpdateItemScores,
   getAppSettings,
   getDb,
   getInterestProfile,
+  getItemById,
   getRankingWeights,
   getSourceById,
   insertDigest,
   insertItem,
   insertJob,
-  listAllItems,
+  listDedupCandidates,
+  listItemMetadata,
   listSources,
   saveEmbedding,
+  type DedupCandidateRow,
 } from './db';
 
 export interface SyncReport {
@@ -49,7 +53,7 @@ export async function syncSingleSource(
   sourceId: string,
   options?: {
     signal?: AbortSignal;
-    sharedItemsPool?: IntelItem[];
+    sharedItemsPool?: DedupCandidateRow[];
   }
 ): Promise<SyncReport> {
   const db = getDb();
@@ -76,7 +80,7 @@ export async function syncSingleSource(
 
   try {
     const result = await fetchFromConnector(source, { signal: options?.signal });
-    const existingItems = options?.sharedItemsPool ?? listAllItems(db);
+    const existingItems = options?.sharedItemsPool ?? listDedupCandidates(db);
     const profile = getInterestProfile(db);
     const weights = getRankingWeights(db);
     const readTopicSet = new Set(
@@ -196,6 +200,9 @@ export async function syncSingleSource(
         clusterId,
         qualityScore: source.qualityRating,
         computedScore: 0.75,
+        aiScore: enriched.aiScore,
+        aiScoreReason: enriched.aiScoreReason,
+        aiEnriched: enriched.usedAi,
         status: 'ready',
         duplicateSources: [],
         read: false,
@@ -208,7 +215,19 @@ export async function syncSingleSource(
 
       newItem.computedScore = scoreIntelItem(newItem, profile, weights, { readTopicSet });
       insertItem(db, newItem);
-      existingItems.unshift(newItem);
+      existingItems.unshift({
+        id: newItem.id,
+        sourceId: newItem.sourceId,
+        externalId: newItem.externalId,
+        canonicalUrl: newItem.canonicalUrl,
+        title: newItem.title,
+        contentHash: newItem.contentHash,
+        simhash: newItem.simhash,
+        clusterId: newItem.clusterId,
+        duplicateSources: newItem.duplicateSources,
+        read: false,
+        topics: newItem.topics,
+      });
 
       const emb = await generateEmbedding(`${newItem.title} ${newItem.summary} ${newItem.topics.join(' ')}`);
       saveEmbedding(db, newItem.id, emb.vector, emb.model);
@@ -328,7 +347,7 @@ export async function syncAllEnabledSources(options?: {
     1,
     Math.min(20, Math.round(options?.concurrency ?? settings.syncConcurrency ?? 6), sources.length)
   );
-  const sharedItemsPool = listAllItems(db);
+  const sharedItemsPool = listDedupCandidates(db);
   const reports: SyncReport[] = [];
   let cursor = 0;
 
@@ -353,25 +372,25 @@ export async function syncAllEnabledSources(options?: {
 
 export function recomputeAllItemScores(): void {
   const db = getDb();
-  const items = listAllItems(db);
+  const items = listItemMetadata(db);
   const profile = getInterestProfile(db);
   const weights = getRankingWeights(db);
   const readTopicSet = new Set(
     items.filter((i) => i.read).flatMap((i) => i.topics.map((t) => t.toLowerCase()))
   );
 
-  const stmt = db.prepare('UPDATE items SET computed_score = ? WHERE id = ?');
-  for (const item of items) {
-    const nextScore = scoreIntelItem(item, profile, weights, { readTopicSet });
-    stmt.run(nextScore, item.id);
-  }
+  const updates = items.map((item) => ({
+    id: item.id,
+    score: scoreIntelItem(item, profile, weights, { readTopicSet }),
+  }));
+  batchUpdateItemScores(db, updates);
 }
 
 export async function generateDailyDigest(): Promise<DailyDigest> {
   const db = getDb();
   const startedAt = Date.now();
   const settings = getAppSettings(db);
-  const items = listAllItems(db).filter((i) => !i.hidden);
+  const items = listItemMetadata(db).filter((i) => !i.hidden);
   const reranked = rerankWithDiversity(items, settings.maxPerSourcePerDay, settings.maxPerCluster);
 
   const toRef = (it: IntelItem): DigestItemRef => ({
@@ -392,7 +411,7 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
   const pool = unreadOrRecent.length >= 5 ? unreadOrRecent : reranked;
   const mustReadItems = pool.slice(0, 5);
   const profile = getInterestProfile(db);
-  const synth = await synthesizeDigestSummary(mustReadItems, pool.slice(0, 14), profile);
+  const synth = await synthesizeDigestSummary(mustReadItems, pool.slice(0, 72), profile);
 
   const mustRead = mustReadItems.map((it) => {
     const ref = toRef(it);
@@ -431,6 +450,7 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
     keyTrends: synth.keyTrends,
     actionItems: synth.actionItems,
     editorNote: synth.editorNote,
+    categoryHighlights: synth.categoryHighlights,
     mustRead,
     quickBrowse,
     readLater: items.filter((i) => i.saved).slice(0, 10).map(toRef),
@@ -458,7 +478,10 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
   return digest;
 }
 
-export async function batchEnrichItems(limit = 10): Promise<{
+export async function batchEnrichItems(
+  limit = 24,
+  options?: { concurrency?: number; includeRead?: boolean; forceAll?: boolean; allowFallback?: boolean }
+): Promise<{
   processed: number;
   succeeded: number;
   failed: number;
@@ -466,57 +489,91 @@ export async function batchEnrichItems(limit = 10): Promise<{
 }> {
   const db = getDb();
   const profile = getInterestProfile(db);
-  const items = listAllItems(db)
-    .filter((i) => !i.hidden && !i.read)
-    .slice(0, Math.min(20, Math.max(1, limit)));
+  const targetCap = Math.min(100, Math.max(1, Math.round(limit)));
+  const candidates = listItemMetadata(db)
+    .filter((i) => !i.hidden && (options?.includeRead ? true : !i.read))
+    .sort((a, b) => {
+      if (!options?.forceAll) {
+        const aEnr = a.aiEnriched ? 1 : 0;
+        const bEnr = b.aiEnriched ? 1 : 0;
+        if (aEnr !== bEnr) return aEnr - bEnr;
+      }
+      if (Math.abs(b.computedScore - a.computedScore) > 0.02) {
+        return b.computedScore - a.computedScore;
+      }
+      return Date.parse(b.publishedAt) - Date.parse(a.publishedAt);
+    })
+    .slice(0, targetCap);
 
   let processed = 0;
   let succeeded = 0;
   let failed = 0;
   let lastError: string | null = null;
+  let authAborted = false;
+  let cursor = 0;
 
-  for (const item of items) {
-    processed++;
-    try {
-      const enriched = await enrichItemContent(
-        {
-          title: item.title,
-          cleanContent: item.cleanContent || item.rawContent || item.title,
-          sourceName: item.sourceName,
-          sourceCategory: item.primaryCategory,
-        },
-        profile,
-        { strict: true }
-      );
-      db.prepare(
-        `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
-         topics = ?, entities = ?, why_recommended = ?, reading_time_min = ? WHERE id = ?`
-      ).run(
-        enriched.summary,
-        JSON.stringify(enriched.keyPoints),
-        JSON.stringify(enriched.categories),
-        enriched.primaryCategory,
-        JSON.stringify(enriched.topics),
-        JSON.stringify(enriched.entities),
-        enriched.whyRecommended,
-        enriched.readingTimeMin,
-        item.id
-      );
+  const workerCount = Math.min(
+    Math.max(1, Math.min(6, Math.round(options?.concurrency ?? 4))),
+    Math.max(1, candidates.length)
+  );
 
-      const emb = await generateEmbedding(
-        `${item.title} ${enriched.summary} ${enriched.topics.join(' ')}`
-      );
-      saveEmbedding(db, item.id, emb.vector, emb.model);
-      succeeded++;
-    } catch (err) {
-      failed++;
-      lastError = err instanceof Error ? err.message : String(err);
-      // Stop early on configuration/auth errors rather than repeating
-      if (lastError.includes('API Key') || lastError.includes('HTTP 401')) {
-        break;
+  const updStmt = db.prepare(
+    `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
+     topics = ?, entities = ?, why_recommended = ?, reading_time_min = ?,
+     ai_score = ?, ai_score_reason = ?, ai_enriched = ? WHERE id = ?`
+  );
+
+  const runWorker = async () => {
+    while (!authAborted) {
+      const idx = cursor++;
+      if (idx >= candidates.length) break;
+      const meta = candidates[idx];
+      const fullItem = getItemById(db, meta.id) ?? meta;
+      processed++;
+      try {
+        const enriched = await enrichItemContent(
+          {
+            title: fullItem.title,
+            cleanContent: fullItem.cleanContent || fullItem.rawContent || fullItem.summary || fullItem.title,
+            sourceName: fullItem.sourceName,
+            sourceCategory: fullItem.primaryCategory,
+            existingTopics: fullItem.topics,
+          },
+          profile,
+          { strict: !options?.allowFallback }
+        );
+        updStmt.run(
+          enriched.summary,
+          JSON.stringify(enriched.keyPoints),
+          JSON.stringify(enriched.categories),
+          enriched.primaryCategory,
+          JSON.stringify(enriched.topics),
+          JSON.stringify(enriched.entities),
+          enriched.whyRecommended,
+          enriched.readingTimeMin,
+          enriched.aiScore,
+          enriched.aiScoreReason,
+          enriched.usedAi ? 1 : 0,
+          fullItem.id
+        );
+
+        const emb = await generateEmbedding(
+          `${fullItem.title} ${enriched.summary} ${enriched.topics.join(' ')}`
+        );
+        saveEmbedding(db, fullItem.id, emb.vector, emb.model);
+        succeeded++;
+      } catch (err) {
+        failed++;
+        lastError = err instanceof Error ? err.message : String(err);
+        if (lastError.includes('API Key') || lastError.includes('HTTP 401')) {
+          authAborted = true;
+          break;
+        }
       }
     }
-  }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   if (succeeded > 0) {
     recomputeAllItemScores();
