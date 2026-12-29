@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Calendar, ChevronDown, ChevronRight, Loader2, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import { formatDateGroupLabel, isExactDateFilter, toLocalDateKey } from '../core/dateBuckets';
-import type { DateBucketFilter, DateBucketSummary, IntelItem } from '../core/types';
+import type { DateBucketFilter, DateBucketSummary, EditorialProfile, IntelItem } from '../core/types';
 import { ItemCard } from './ItemCard';
 
 export type InboxTab = 'inbox' | 'must_read' | 'saved' | 'all';
@@ -24,6 +24,11 @@ interface InboxViewProps {
   selectedCategory: string;
   onCategoryChange: (cat: string) => void;
   categories: string[];
+  profiles?: EditorialProfile[];
+  selectedProfileId?: string;
+  onProfileChange?: (profileId: string) => void;
+  hideFiltered?: boolean;
+  onHideFilteredChange?: (hide: boolean) => void;
   selectedItemId: string | null;
   onOpenItem: (item: IntelItem) => void;
   onToggleRead: (item: IntelItem) => void;
@@ -51,6 +56,11 @@ export const InboxView: React.FC<InboxViewProps> = ({
   selectedCategory,
   onCategoryChange,
   categories,
+  profiles = [],
+  selectedProfileId = 'all',
+  onProfileChange,
+  hideFiltered = false,
+  onHideFilteredChange,
   selectedItemId,
   onOpenItem,
   onToggleRead,
@@ -132,7 +142,30 @@ export const InboxView: React.FC<InboxViewProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {profiles.length > 0 && onProfileChange && (
+            <>
+              <label htmlFor="inbox-profile-filter" className="sr-only">
+                按处理模板筛选
+              </label>
+              <select
+                id="inbox-profile-filter"
+                value={selectedProfileId}
+                onChange={(e) => onProfileChange(e.target.value)}
+                className="rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-200 focus:outline-none focus:ring-2 focus:ring-teal-700/30"
+              >
+                <option value="all">全部模板</option>
+                {profiles
+                  .filter((p) => p.enabled)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </select>
+            </>
+          )}
+
           <label htmlFor="inbox-category-filter" className="sr-only">
             按分类筛选
           </label>
@@ -149,6 +182,21 @@ export const InboxView: React.FC<InboxViewProps> = ({
               </option>
             ))}
           </select>
+
+          {onHideFilteredChange && (
+            <button
+              type="button"
+              onClick={() => onHideFilteredChange(!hideFiltered)}
+              aria-pressed={hideFiltered}
+              className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                hideFiltered
+                  ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300'
+                  : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800'
+              }`}
+            >
+              {hideFiltered ? '已隐藏低分噪音' : '隐藏低分噪音'}
+            </button>
+          )}
 
           <button
             type="button"

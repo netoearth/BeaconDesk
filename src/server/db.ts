@@ -1,25 +1,31 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { computeDateBoundaries, isExactDateFilter, toLocalDateKey } from '../core/dateBuckets';
+import { DEFAULT_EDITORIAL_PROFILES, sanitizeEditorialProfile } from '../core/profiles';
 import { computeDeterministicEmbedding } from '../core/search';
 import { rerankWithDiversity } from '../core/ranking';
 import type {
   AppSettings,
   CategoryStats,
+  CommunityComment,
   ConnectorCredentialsStatus,
   DailyDigest,
   DateBucketFilter,
   DateBucketSummary,
   DateDayCount,
   DuplicateSourceRef,
+  EditorialProfile,
   EmbeddingMode,
   IntelItem,
   IntelSource,
   InterestProfile,
+  ItemHistoryContext,
   JobRecord,
   LlmConfigPublic,
   LlmProviderId,
+  McpConfigPublic,
   NotificationConfig,
   ProxyConfigPublic,
   ProxyProtocol,
@@ -219,7 +225,30 @@ function initSchema(db: DatabaseSync): void {
   if (!colNames.has('ai_enriched')) {
     db.exec('ALTER TABLE items ADD COLUMN ai_enriched INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!colNames.has('profile_id')) {
+    db.exec("ALTER TABLE items ADD COLUMN profile_id TEXT NOT NULL DEFAULT '';");
+  }
+  if (!colNames.has('stage1_score')) {
+    db.exec('ALTER TABLE items ADD COLUMN stage1_score REAL;');
+  }
+  if (!colNames.has('stage1_reason')) {
+    db.exec("ALTER TABLE items ADD COLUMN stage1_reason TEXT NOT NULL DEFAULT '';");
+  }
+  if (!colNames.has('stage1_passed')) {
+    db.exec('ALTER TABLE items ADD COLUMN stage1_passed INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!colNames.has('history_context')) {
+    db.exec("ALTER TABLE items ADD COLUMN history_context TEXT NOT NULL DEFAULT '';");
+  }
+  if (!colNames.has('community_comments')) {
+    db.exec("ALTER TABLE items ADD COLUMN community_comments TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!colNames.has('fulltext_fetched')) {
+    db.exec('ALTER TABLE items ADD COLUMN fulltext_fetched INTEGER NOT NULL DEFAULT 0;');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_items_enriched_pub ON items (ai_enriched, published_at DESC);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_items_stage1 ON items (stage1_passed, stage1_score DESC);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_items_profile ON items (profile_id, published_at DESC);');
 }
 
 function seedIfEmpty(db: DatabaseSync): void {
@@ -498,8 +527,10 @@ export function insertItem(db: DatabaseSync, it: IntelItem): void {
       raw_content, clean_content, summary, key_points, categories, primary_category,
       topics, entities, why_recommended, reading_time_min, content_hash, simhash,
       cluster_id, quality_score, computed_score, ai_score, ai_score_reason, ai_enriched,
+      profile_id, stage1_score, stage1_reason, stage1_passed, history_context,
+      community_comments, fulltext_fetched,
       status, duplicate_sources
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     it.id,
     it.sourceId,
@@ -532,6 +563,13 @@ export function insertItem(db: DatabaseSync, it: IntelItem): void {
     typeof it.aiScore === 'number' ? it.aiScore : null,
     it.aiScoreReason ?? '',
     it.aiEnriched ? 1 : 0,
+    it.profileId ?? '',
+    typeof it.stage1Score === 'number' ? it.stage1Score : null,
+    it.stage1Reason ?? '',
+    it.stage1Passed === false ? 0 : 1,
+    it.historyContext ? JSON.stringify(it.historyContext) : '',
+    JSON.stringify(it.communityComments ?? []),
+    it.fulltextFetched ? 1 : 0,
     it.status,
     JSON.stringify(it.duplicateSources)
   );
@@ -558,10 +596,24 @@ const ITEM_METADATA_SELECT_COLS = `
   i.summary, i.key_points, i.categories, i.primary_category, i.topics, i.entities,
   i.why_recommended, i.reading_time_min, i.content_hash, i.simhash, i.cluster_id,
   i.quality_score, i.computed_score, i.ai_score, i.ai_score_reason, i.ai_enriched,
+  i.profile_id, i.stage1_score, i.stage1_reason, i.stage1_passed, i.history_context,
+  i.community_comments, i.fulltext_fetched,
   i.status, i.duplicate_sources
 `;
 
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return fallback;
+  try {
+    return JSON.parse(s) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 function rowToItem(r: Record<string, unknown>): IntelItem {
+  const parsedHistory = safeParseJson<ItemHistoryContext | null>(r.history_context, null);
+  const parsedComments = safeParseJson<CommunityComment[]>(r.community_comments, []);
   return {
     id: String(r.id),
     sourceId: String(r.source_id),
@@ -579,11 +631,11 @@ function rowToItem(r: Record<string, unknown>): IntelItem {
     rawContent: String(r.raw_content || ''),
     cleanContent: String(r.clean_content || ''),
     summary: String(r.summary || ''),
-    keyPoints: JSON.parse(String(r.key_points || '[]')),
-    categories: JSON.parse(String(r.categories || '[]')),
+    keyPoints: safeParseJson<string[]>(r.key_points, []),
+    categories: safeParseJson(r.categories, []),
     primaryCategory: String(r.primary_category || '其他'),
-    topics: JSON.parse(String(r.topics || '[]')),
-    entities: JSON.parse(String(r.entities || '[]')),
+    topics: safeParseJson<string[]>(r.topics, []),
+    entities: safeParseJson<string[]>(r.entities, []),
     whyRecommended: String(r.why_recommended || ''),
     readingTimeMin: Number(r.reading_time_min || 3),
     contentHash: String(r.content_hash || ''),
@@ -594,8 +646,15 @@ function rowToItem(r: Record<string, unknown>): IntelItem {
     aiScore: r.ai_score === null || r.ai_score === undefined ? undefined : Number(r.ai_score),
     aiScoreReason: r.ai_score_reason ? String(r.ai_score_reason) : undefined,
     aiEnriched: Boolean(r.ai_enriched),
+    profileId: r.profile_id ? String(r.profile_id) : undefined,
+    stage1Score: r.stage1_score === null || r.stage1_score === undefined ? undefined : Number(r.stage1_score),
+    stage1Reason: r.stage1_reason ? String(r.stage1_reason) : undefined,
+    stage1Passed: r.stage1_passed === undefined || r.stage1_passed === null ? true : Boolean(r.stage1_passed),
+    historyContext: parsedHistory && parsedHistory.summary ? parsedHistory : undefined,
+    communityComments: Array.isArray(parsedComments) && parsedComments.length > 0 ? parsedComments : undefined,
+    fulltextFetched: Boolean(r.fulltext_fetched),
     status: String(r.status || 'ready') as IntelItem['status'],
-    duplicateSources: JSON.parse(String(r.duplicate_sources || '[]')),
+    duplicateSources: safeParseJson(r.duplicate_sources, []),
     read: Boolean(r.read),
     saved: Boolean(r.saved),
     hidden: Boolean(r.hidden),
@@ -702,6 +761,8 @@ export interface ItemsQueryOptions {
   unreadOnly?: boolean;
   category?: string;
   sourceId?: string;
+  profileId?: string;
+  hideFiltered?: boolean;
   topic?: string;
   q?: string;
   dateFilter?: DateBucketFilter;
@@ -749,6 +810,15 @@ export function queryItemsPaginated(
   if (options.sourceId) {
     whereClauses.push('i.source_id = ?');
     params.push(options.sourceId);
+  }
+
+  if (options.profileId && options.profileId !== 'all') {
+    whereClauses.push('i.profile_id = ?');
+    params.push(options.profileId);
+  }
+
+  if (options.hideFiltered) {
+    whereClauses.push('COALESCE(i.stage1_passed, 1) = 1');
   }
 
   if (options.topic && options.topic.trim()) {
@@ -1221,10 +1291,44 @@ export function getRankingWeights(db: DatabaseSync): RankingWeights {
 }
 
 export function getAppSettings(db: DatabaseSync): AppSettings {
-  const merged = { ...DEFAULT_APP_SETTINGS, ...getSetting<Partial<AppSettings>>(db, 'app_settings', {}) };
+  const merged = {
+    twoStageFunnelEnabled: true,
+    digestBilingual: false,
+    digestMaxTotal: 24,
+    digestMaxPerCategory: 5,
+    autoFetchFullText: false,
+    mcpEnabled: true,
+    ...DEFAULT_APP_SETTINGS,
+    ...getSetting<Partial<AppSettings>>(db, 'app_settings', {}),
+  };
   const rawConc = Number(merged.syncConcurrency);
   merged.syncConcurrency = Number.isFinite(rawConc) ? Math.max(1, Math.min(20, Math.round(rawConc))) : 6;
+  const rawMaxTotal = Number(merged.digestMaxTotal);
+  merged.digestMaxTotal = Number.isFinite(rawMaxTotal) ? Math.max(6, Math.min(60, Math.round(rawMaxTotal))) : 24;
+  const rawMaxCat = Number(merged.digestMaxPerCategory);
+  merged.digestMaxPerCategory = Number.isFinite(rawMaxCat) ? Math.max(1, Math.min(15, Math.round(rawMaxCat))) : 5;
   return merged;
+}
+
+export function getEditorialProfiles(db: DatabaseSync): EditorialProfile[] {
+  const stored = getSetting<EditorialProfile[] | null>(db, 'editorial_profiles', null);
+  if (!Array.isArray(stored) || stored.length === 0) {
+    return DEFAULT_EDITORIAL_PROFILES.map((p) => ({ ...p }));
+  }
+  return stored.map((p, idx) => sanitizeEditorialProfile(p, idx));
+}
+
+export function saveEditorialProfiles(db: DatabaseSync, profiles: EditorialProfile[]): EditorialProfile[] {
+  const cleaned = profiles.map((p, idx) => sanitizeEditorialProfile(p, idx));
+  const finalList = cleaned.length > 0 ? cleaned : DEFAULT_EDITORIAL_PROFILES.map((p) => ({ ...p }));
+  setSetting(db, 'editorial_profiles', finalList);
+  return finalList;
+}
+
+export function resetEditorialProfiles(db: DatabaseSync): EditorialProfile[] {
+  const defaults = DEFAULT_EDITORIAL_PROFILES.map((p) => ({ ...p }));
+  setSetting(db, 'editorial_profiles', defaults);
+  return defaults;
 }
 
 export interface StoredLlmConfig {
@@ -1347,6 +1451,7 @@ export interface StoredConnectorSecrets {
   telegramBotToken: string;
   emailUser: string;
   emailPassword: string;
+  githubToken: string;
 }
 
 export function getConnectorSecrets(db: DatabaseSync): StoredConnectorSecrets {
@@ -1358,6 +1463,7 @@ export function getConnectorSecrets(db: DatabaseSync): StoredConnectorSecrets {
     telegramBotToken: decryptSecret(raw.telegramBotToken || '') || process.env.TELEGRAM_BOT_TOKEN?.trim() || '',
     emailUser: raw.emailUser || process.env.IMAP_USER?.trim() || '',
     emailPassword: decryptSecret(raw.emailPassword || '') || process.env.IMAP_PASSWORD?.trim() || '',
+    githubToken: decryptSecret(raw.githubToken || '') || process.env.GITHUB_TOKEN?.trim() || '',
   };
 }
 
@@ -1370,6 +1476,7 @@ export function getConnectorCredentialsStatus(db: DatabaseSync): ConnectorCreden
     hasTelegramBotToken: Boolean(s.telegramBotToken),
     emailUser: s.emailUser,
     hasEmailPassword: Boolean(s.emailPassword),
+    hasGithubToken: Boolean(s.githubToken),
   };
 }
 
@@ -1396,6 +1503,9 @@ export function saveConnectorSecrets(
   }
   if (typeof patch.emailPassword === 'string') {
     next.emailPassword = patch.emailPassword.trim() ? encryptSecret(patch.emailPassword.trim()) : '';
+  }
+  if (typeof patch.githubToken === 'string') {
+    next.githubToken = patch.githubToken.trim() ? encryptSecret(patch.githubToken.trim()) : '';
   }
   setSetting(db, 'connector_secrets', next);
   return getConnectorCredentialsStatus(db);
@@ -1635,4 +1745,66 @@ export function saveProxyConfig(
   setSetting(db, 'proxy_config', next);
   return getPublicProxyConfig(db);
 }
+
+interface StoredMcpConfig {
+  enabled: boolean;
+  encryptedToken: string;
+}
+
+export function getStoredMcpToken(db: DatabaseSync): string {
+  const saved = getSetting<Partial<StoredMcpConfig>>(db, 'mcp_config', {});
+  return decryptSecret(saved.encryptedToken || '') || process.env.BEACON_MCP_TOKEN?.trim() || '';
+}
+
+export function getPublicMcpConfig(db: DatabaseSync): McpConfigPublic {
+  const saved = getSetting<Partial<StoredMcpConfig>>(db, 'mcp_config', {});
+  const settings = getAppSettings(db);
+  const enabled = typeof saved.enabled === 'boolean' ? saved.enabled : settings.mcpEnabled !== false;
+  const token = getStoredMcpToken(db);
+  return {
+    enabled,
+    hasToken: Boolean(token),
+    maskedToken: token ? maskSecret(token) : '',
+    endpointPath: '/api/mcp',
+    toolsCount: 6,
+  };
+}
+
+export function saveMcpConfig(
+  db: DatabaseSync,
+  patch: Partial<{
+    enabled: boolean;
+    rotateToken: boolean;
+    clearToken: boolean;
+    customToken: string;
+  }>
+): { config: McpConfigPublic; plainToken?: string } {
+  const saved = getSetting<Partial<StoredMcpConfig>>(db, 'mcp_config', {});
+  const settings = getAppSettings(db);
+  const nextEnabled =
+    typeof patch.enabled === 'boolean'
+      ? patch.enabled
+      : typeof saved.enabled === 'boolean'
+        ? saved.enabled
+        : settings.mcpEnabled !== false;
+  let encryptedToken = saved.encryptedToken || '';
+  let plainToken: string | undefined;
+
+  if (patch.clearToken) {
+    encryptedToken = '';
+  } else if (patch.rotateToken) {
+    plainToken = `bd_mcp_${crypto.randomBytes(24).toString('hex')}`;
+    encryptedToken = encryptSecret(plainToken);
+  } else if (typeof patch.customToken === 'string' && patch.customToken.trim()) {
+    plainToken = patch.customToken.trim();
+    encryptedToken = encryptSecret(plainToken);
+  }
+
+  setSetting(db, 'mcp_config', { enabled: nextEnabled, encryptedToken });
+  if (typeof patch.enabled === 'boolean') {
+    setSetting(db, 'app_settings', { ...settings, mcpEnabled: nextEnabled });
+  }
+  return { config: getPublicMcpConfig(db), plainToken };
+}
+
 

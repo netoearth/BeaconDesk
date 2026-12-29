@@ -4,7 +4,10 @@ import {
   Check,
   ExternalLink,
   EyeOff,
+  FileText,
+  History,
   Loader2,
+  MessageSquare,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
@@ -37,6 +40,8 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
   const [savingNote, setSavingNote] = useState(false);
   const [enriching, setEnriching] = useState(false);
   const [enrichError, setEnrichError] = useState<string | null>(null);
+  const [fetchingFullText, setFetchingFullText] = useState(false);
+  const [fullTextMsg, setFullTextMsg] = useState<string | null>(null);
   const [related, setRelated] = useState<IntelItem[]>([]);
   const [fontScale, setFontScale] = useState<'sm' | 'base' | 'lg'>('base');
 
@@ -48,6 +53,7 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
     setFullItem(item);
     setNote(item.note || '');
     setEnrichError(null);
+    setFullTextMsg(null);
     let active = true;
     apiRequest<{ item: IntelItem; related: IntelItem[] }>(`/api/items/${item.id}`)
       .then((res) => {
@@ -113,6 +119,39 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
       setEnrichError(err instanceof Error ? err.message : 'AI 分析失败');
     } finally {
       setEnriching(false);
+    }
+  };
+
+  const handleFetchFullText = async () => {
+    setFetchingFullText(true);
+    setFullTextMsg(null);
+    setEnrichError(null);
+    try {
+      const res = await apiRequest<{
+        item: IntelItem;
+        extractedLength: number;
+        commentsAdded: number;
+      }>(`/api/items/${activeItem.id}/fetch-fulltext`, {
+        method: 'POST',
+      });
+      setFullItem(res.item);
+      onItemUpdated(res.item);
+      setFullTextMsg(
+        `已抓取正文（${res.extractedLength} 字符）${res.commentsAdded > 0 ? `并补充 ${res.commentsAdded} 条社区讨论` : ''}`
+      );
+    } catch (err) {
+      setEnrichError(err instanceof Error ? err.message : '原文全文抓取失败');
+    } finally {
+      setFetchingFullText(false);
+    }
+  };
+
+  const handleOpenHistoryRef = async (refItemId: string) => {
+    try {
+      const res = await apiRequest<{ item: IntelItem }>(`/api/items/${refItemId}`);
+      onOpenRelated(res.item);
+    } catch {
+      // Ignore missing historical item
     }
   };
 
@@ -218,12 +257,26 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
                 阅读原文 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleFetchFullText}
+                  disabled={fetchingFullText}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {fetchingFullText ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {activeItem.fulltextFetched ? '刷新原文全文' : '抓取原文全文'}
+                </button>
+
                 <button
                   type="button"
                   onClick={handleReEnrich}
                   disabled={enriching}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   {enriching ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -233,7 +286,7 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
                   AI 重新提炼与打分
                 </button>
 
-                <div className="flex items-center rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 p-0.5 text-xs">
+                <div className="flex items-center rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 p-0.5 text-xs shrink-0">
                   {(['sm', 'base', 'lg'] as const).map((sz) => (
                     <button
                       key={sz}
@@ -251,6 +304,15 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
                 </div>
               </div>
             </div>
+
+            {fullTextMsg && (
+              <div
+                role="status"
+                className="text-xs text-teal-800 dark:text-teal-300 bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-900 rounded-lg px-3 py-2"
+              >
+                {fullTextMsg}
+              </div>
+            )}
 
             {enrichError && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
@@ -295,6 +357,13 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
               <p className="text-teal-800 dark:text-teal-300">
                 为什么推荐给我：{activeItem.whyRecommended}
               </p>
+              {typeof activeItem.stage1Score === 'number' && (
+                <p className="text-neutral-500 dark:text-neutral-400 tabular-nums">
+                  两阶段初筛：{activeItem.stage1Score.toFixed(1)}/10
+                  {activeItem.stage1Passed === false ? '（未达阈值）' : '（已通过）'}
+                  {activeItem.stage1Reason ? ` · ${activeItem.stage1Reason}` : ''}
+                </p>
+              )}
               {activeItem.aiScoreReason && (
                 <p className="text-neutral-500 dark:text-neutral-400">
                   AI 质量打分说明（{typeof activeItem.aiScore === 'number' ? activeItem.aiScore.toFixed(2) : '-'}）：
@@ -304,19 +373,83 @@ export const ReaderDrawer: React.FC<ReaderDrawerProps> = ({
             </div>
           </section>
 
+          {/* Historical Context Continuity */}
+          {activeItem.historyContext?.summary && (
+            <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-4 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                <History className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+                历史脉络与前情提要
+              </div>
+              <p className="text-xs leading-relaxed text-neutral-700 dark:text-neutral-300">
+                {activeItem.historyContext.summary}
+              </p>
+              {activeItem.historyContext.relatedItems.length > 0 && (
+                <div className="pt-1.5 border-t border-neutral-100 dark:border-neutral-800 space-y-1.5">
+                  {activeItem.historyContext.relatedItems.map((ref) => (
+                    <button
+                      key={ref.itemId}
+                      type="button"
+                      onClick={() => handleOpenHistoryRef(ref.itemId)}
+                      className="w-full text-left flex items-center justify-between gap-2 text-xs text-neutral-700 dark:text-neutral-300 hover:text-teal-700 dark:hover:text-teal-400"
+                    >
+                      <span className="truncate">{ref.title}</span>
+                      <span className="text-[11px] text-neutral-400 tabular-nums shrink-0">
+                        {ref.sourceName} · {ref.publishedAt.slice(0, 10)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Cleaned Reader Content */}
           <section className="space-y-2.5">
-            <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-              清洗后正文摘录
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                {activeItem.fulltextFetched ? '已抓取完整正文' : '清洗后正文摘录'}
+              </h3>
+              {activeItem.fulltextFetched && (
+                <span className="text-[11px] text-teal-700 dark:text-teal-400">
+                  已从源网页提取全文
+                </span>
+              )}
+            </div>
             <div
               className={`${bodySizeClass} leading-relaxed text-neutral-800 dark:text-neutral-200 whitespace-pre-line`}
             >
               {activeItem.cleanContent ||
                 activeItem.rawContent ||
-                '当前来源仅提供了标题与外链，请点击上方「阅读原文」查看完整网页。'}
+                '当前来源仅提供了标题与外链，请点击上方「抓取原文全文」或「阅读原文」查看完整网页。'}
             </div>
           </section>
+
+          {/* Community Top Comments (HN / Reddit / GitHub) */}
+          {activeItem.communityComments && activeItem.communityComments.length > 0 && (
+            <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-4 space-y-3">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                <MessageSquare className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+                社区高赞讨论摘录（{activeItem.communityComments.length}）
+              </div>
+              <div className="divide-y divide-neutral-100 dark:divide-neutral-800">
+                {activeItem.communityComments.map((comment, idx) => (
+                  <div key={idx} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      <span className="font-medium text-neutral-700 dark:text-neutral-300">
+                        {comment.author} · {comment.platform === 'hn' ? 'Hacker News' : comment.platform === 'reddit' ? 'Reddit' : 'GitHub'}
+                      </span>
+                      {typeof comment.score === 'number' && (
+                        <span className="font-mono tabular-nums">+{comment.score}</span>
+                      )}
+                    </div>
+                    <p className="text-xs leading-relaxed text-neutral-700 dark:text-neutral-300 whitespace-pre-line">
+                      {comment.text}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Cross-Source Duplicate Info */}
           {activeItem.duplicateSources.length > 0 && (

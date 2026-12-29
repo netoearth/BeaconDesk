@@ -2,13 +2,16 @@ import React, { useState } from 'react';
 import {
   Bell,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   Eye,
   EyeOff,
   Globe,
+  KeyRound,
   Loader2,
   Lock,
+  Plug,
   Radio,
   RotateCcw,
   ShieldCheck,
@@ -23,6 +26,7 @@ import type {
   InterestProfile,
   LlmConfigPublic,
   LlmProviderId,
+  McpConfigPublic,
   NotificationConfig,
   ProxyConfigPublic,
   ProxyProtocol,
@@ -38,6 +42,7 @@ interface SettingsViewProps {
   llmConfig: LlmConfigPublic;
   notificationConfig: NotificationConfig;
   proxyConfig: ProxyConfigPublic;
+  mcpConfig: McpConfigPublic | null;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onRefreshAll: () => Promise<void>;
@@ -75,6 +80,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   llmConfig,
   notificationConfig,
   proxyConfig,
+  mcpConfig,
   theme,
   onToggleTheme,
   onRefreshAll,
@@ -131,10 +137,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [maxPerSource, setMaxPerSource] = useState(appSettings.maxPerSourcePerDay);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(appSettings.autoSyncEnabled ?? true);
   const [syncConcurrency, setSyncConcurrency] = useState(appSettings.syncConcurrency ?? 6);
+  const [twoStageFunnelEnabled, setTwoStageFunnelEnabled] = useState(
+    appSettings.twoStageFunnelEnabled ?? true
+  );
+  const [digestBilingual, setDigestBilingual] = useState(appSettings.digestBilingual ?? false);
+  const [autoFetchFullText, setAutoFetchFullText] = useState(appSettings.autoFetchFullText ?? false);
+  const [digestMaxTotal, setDigestMaxTotal] = useState(appSettings.digestMaxTotal ?? 24);
+  const [digestMaxPerCategory, setDigestMaxPerCategory] = useState(
+    appSettings.digestMaxPerCategory ?? 5
+  );
   const [negTopicInput, setNegTopicInput] = useState(interestProfile.negativeTopics.join(', '));
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // MCP Server Config State
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpPlainToken, setMcpPlainToken] = useState<string | null>(null);
+  const [mcpMsg, setMcpMsg] = useState<string | null>(null);
+  const [mcpCopiedSnippet, setMcpCopiedSnippet] = useState(false);
+  const [mcpCopiedToken, setMcpCopiedToken] = useState(false);
 
   // Optional password lock state
   const [newPassword, setNewPassword] = useState('');
@@ -281,6 +303,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             maxPerSourcePerDay: Number(maxPerSource),
             autoSyncEnabled,
             syncConcurrency: Math.max(1, Math.min(20, Number(syncConcurrency) || 6)),
+            twoStageFunnelEnabled,
+            digestBilingual,
+            autoFetchFullText,
+            digestMaxTotal: Math.max(6, Math.min(60, Number(digestMaxTotal) || 24)),
+            digestMaxPerCategory: Math.max(1, Math.min(15, Number(digestMaxPerCategory) || 5)),
             llmModelSummary: model,
             llmModelClassify: fastModel || model,
           },
@@ -394,6 +421,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setAuthMsg(err instanceof Error ? err.message : '关闭失败');
     }
   };
+
+  const handleUpdateMcp = async (patch: {
+    enabled?: boolean;
+    rotateToken?: boolean;
+    clearToken?: boolean;
+  }) => {
+    setMcpBusy(true);
+    setMcpMsg(null);
+    try {
+      const res = await apiRequest<{ mcpConfig: McpConfigPublic; plainToken?: string }>(
+        '/api/mcp/config',
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      if (res.plainToken) {
+        setMcpPlainToken(res.plainToken);
+        setMcpMsg('已生成新的 MCP Bearer Token，请立即复制保存（离开页面后不再展示明文）。');
+      } else if (patch.clearToken) {
+        setMcpPlainToken(null);
+        setMcpMsg('已清除 MCP Token。');
+      } else if (typeof patch.enabled === 'boolean') {
+        setMcpMsg(patch.enabled ? 'MCP Server 已启用。' : 'MCP Server 已关闭。');
+      }
+      await onRefreshAll();
+    } catch (err) {
+      setMcpMsg(err instanceof Error ? err.message : '更新 MCP 配置失败');
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const mcpEndpointUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${mcpConfig?.endpointPath || '/api/mcp'}`
+      : 'http://localhost:3000/api/mcp';
+
+  const mcpClientSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        beacondesk: {
+          url: mcpEndpointUrl,
+          ...(mcpPlainToken || mcpConfig?.hasToken
+            ? {
+                headers: {
+                  Authorization: `Bearer ${mcpPlainToken || '<YOUR_MCP_TOKEN>'}`,
+                },
+              }
+            : {}),
+        },
+      },
+    },
+    null,
+    2
+  );
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -973,6 +1056,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-2 border-t border-neutral-100 dark:border-neutral-800">
+            <div>
+              <label htmlFor="set-digest-max-total" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                每日简报总条目配额 (6–60)
+              </label>
+              <input
+                id="set-digest-max-total"
+                type="number"
+                min={6}
+                max={60}
+                value={digestMaxTotal}
+                onChange={(e) => setDigestMaxTotal(Number(e.target.value))}
+                className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm tabular-nums text-neutral-900 dark:text-neutral-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="set-digest-max-cat" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                单分类简报上限 (1–15)
+              </label>
+              <input
+                id="set-digest-max-cat"
+                type="number"
+                min={1}
+                max={15}
+                value={digestMaxPerCategory}
+                onChange={(e) => setDigestMaxPerCategory(Number(e.target.value))}
+                className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm tabular-nums text-neutral-900 dark:text-neutral-100"
+              />
+            </div>
+
+            <div className="sm:col-span-2 flex flex-col justify-center gap-2 text-xs text-neutral-700 dark:text-neutral-300">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={twoStageFunnelEnabled}
+                  onChange={(e) => setTwoStageFunnelEnabled(e.target.checked)}
+                  className="accent-teal-700"
+                />
+                启用两阶段 AI 漏斗（轻量模型批量初筛 → 仅高分条目深度精炼）
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={digestBilingual}
+                  onChange={(e) => setDigestBilingual(e.target.checked)}
+                  className="accent-teal-700"
+                />
+                定时简报默认生成中英双语对照版
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoFetchFullText}
+                  onChange={(e) => setAutoFetchFullText(e.target.checked)}
+                  className="accent-teal-700"
+                />
+                同步时自动对过短 RSS 摘要抓取网页原文全文（SSRF 校验保护）
+              </label>
+            </div>
+          </div>
+
           <div>
             <label htmlFor="set-neg-topics" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
               屏蔽负向主题（逗号分隔）
@@ -1251,6 +1396,145 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Built-in MCP Server Integration Card */}
+      <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Plug className="h-4 w-4 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                内置 MCP Server（供 Claude Code / Cursor 等外部 AI 助手调用）
+              </h3>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                标准 JSON-RPC 2.0 MCP 接口，暴露 {mcpConfig?.toolsCount ?? 6} 个情报查询/同步工具与 2 个实时资源。
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              disabled={mcpBusy}
+              checked={mcpConfig?.enabled ?? true}
+              onChange={(e) => handleUpdateMcp({ enabled: e.target.checked })}
+              className="accent-teal-700"
+            />
+            {mcpConfig?.enabled ?? true ? 'MCP 服务已启用' : 'MCP 服务已关闭'}
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8] dark:bg-neutral-900/60 p-3 space-y-1.5">
+            <div className="text-neutral-500 dark:text-neutral-400">MCP Endpoint (Streamable HTTP POST)</div>
+            <div className="font-mono text-neutral-900 dark:text-neutral-100 break-all">
+              {mcpEndpointUrl}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8] dark:bg-neutral-900/60 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-neutral-500 dark:text-neutral-400">Bearer Token 鉴权</span>
+              <span className="font-mono text-neutral-700 dark:text-neutral-300">
+                {mcpConfig?.hasToken ? mcpConfig.maskedToken : '未设置（跟随工作区登录态）'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={mcpBusy}
+                onClick={() => handleUpdateMcp({ rotateToken: true })}
+                className="inline-flex items-center gap-1 rounded-md border border-teal-700/40 bg-teal-50/70 dark:bg-teal-950/40 px-2.5 py-1 text-[11px] font-medium text-teal-800 dark:text-teal-300 hover:bg-teal-100/80 disabled:opacity-50 whitespace-nowrap"
+              >
+                <KeyRound className="h-3 w-3" aria-hidden="true" />
+                {mcpConfig?.hasToken ? '轮换 Token' : '生成 MCP Token'}
+              </button>
+              {mcpConfig?.hasToken && (
+                <button
+                  type="button"
+                  disabled={mcpBusy}
+                  onClick={() => handleUpdateMcp({ clearToken: true })}
+                  className="rounded-md border border-neutral-200 dark:border-neutral-700 px-2.5 py-1 text-[11px] text-neutral-600 dark:text-neutral-300 hover:text-red-600 whitespace-nowrap"
+                >
+                  清除 Token
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {mcpPlainToken && (
+          <div
+            role="status"
+            className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-3 space-y-2 text-xs"
+          >
+            <div className="font-medium text-amber-900 dark:text-amber-200">
+              新生成的 MCP Token（仅展示这一次，请立即复制）：
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <code className="font-mono text-neutral-900 dark:text-neutral-100 break-all">
+                {mcpPlainToken}
+              </code>
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(mcpPlainToken);
+                  setMcpCopiedToken(true);
+                  setTimeout(() => setMcpCopiedToken(false), 2000);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-400 dark:border-amber-700 bg-white dark:bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-neutral-800 dark:text-neutral-100 shrink-0 whitespace-nowrap"
+              >
+                <Copy className="h-3 w-3" aria-hidden="true" />
+                {mcpCopiedToken ? '已复制' : '复制 Token'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {mcpMsg && (
+          <p role="status" className="text-xs text-teal-800 dark:text-teal-300">
+            {mcpMsg}
+          </p>
+        )}
+
+        <div className="text-xs text-neutral-600 dark:text-neutral-400 space-y-1">
+          <div>
+            可用工具：<span className="font-mono">get_must_read</span> ·{' '}
+            <span className="font-mono">search_intelligence</span> ·{' '}
+            <span className="font-mono">get_latest_digest</span> ·{' '}
+            <span className="font-mono">get_item_detail</span> ·{' '}
+            <span className="font-mono">list_profiles_and_sources</span> ·{' '}
+            <span className="font-mono">trigger_sync</span>
+          </div>
+          <div>
+            可用资源：<span className="font-mono">beacondesk://digest/latest</span> ·{' '}
+            <span className="font-mono">beacondesk://inbox/must-read</span>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-neutral-700 dark:text-neutral-300">
+              Claude Code / Cursor 客户端配置示例 (JSON)
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(mcpClientSnippet);
+                setMcpCopiedSnippet(true);
+                setTimeout(() => setMcpCopiedSnippet(false), 2000);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-neutral-200 dark:border-neutral-700 px-2.5 py-1 text-[11px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 whitespace-nowrap"
+            >
+              <Copy className="h-3 w-3" aria-hidden="true" />
+              {mcpCopiedSnippet ? '已复制配置' : '复制配置 JSON'}
+            </button>
+          </div>
+          <pre className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8] dark:bg-neutral-900 p-3 text-[11px] font-mono text-neutral-800 dark:text-neutral-200 overflow-x-auto">
+            {mcpClientSnippet}
+          </pre>
+        </div>
+      </section>
     </div>
   );
 };

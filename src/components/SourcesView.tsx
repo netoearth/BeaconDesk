@@ -38,17 +38,21 @@ interface SourcesViewProps {
 }
 
 const PRESET_SOURCES: Array<{
+  key: string;
   name: string;
   type: SourceType;
   category: string;
-  url: string;
+  config: Record<string, unknown>;
 }> = [
-  { name: '阮一峰的网络日志', type: 'rss', category: 'IT/编程', url: 'https://www.ruanyifeng.com/blog/atom.xml' },
-  { name: '少数派 sspai', type: 'rss', category: '产品/设计', url: 'https://sspai.com/feed' },
-  { name: 'InfoQ 中文站', type: 'rss', category: 'IT/编程', url: 'https://www.infoq.cn/feed' },
-  { name: 'V2EX 最热主题', type: 'rss', category: 'IT/编程', url: 'https://www.v2ex.com/index.xml' },
-  { name: 'Simon Willison AI Blog', type: 'rss', category: 'AI/大模型', url: 'https://simonwillison.net/atom/everything/' },
-  { name: 'arXiv cs.AI 论文更新', type: 'rss', category: 'AI/大模型', url: 'https://rss.arxiv.org/rss/cs.AI' },
+  { key: 'ruanyifeng', name: '阮一峰的网络日志', type: 'rss', category: 'IT/编程', config: { url: 'https://www.ruanyifeng.com/blog/atom.xml' } },
+  { key: 'sspai', name: '少数派 sspai', type: 'rss', category: '产品/设计', config: { url: 'https://sspai.com/feed' } },
+  { key: 'infoq', name: 'InfoQ 中文站', type: 'rss', category: 'IT/编程', config: { url: 'https://www.infoq.cn/feed' } },
+  { key: 'simon', name: 'Simon Willison AI Blog', type: 'rss', category: 'AI/大模型', config: { url: 'https://simonwillison.net/atom/everything/' } },
+  { key: 'arxiv-ai', name: 'arXiv cs.AI 论文更新', type: 'rss', category: 'AI/大模型', config: { url: 'https://rss.arxiv.org/rss/cs.AI' } },
+  { key: 'gh-trending', name: 'GitHub Trending（每日热门）', type: 'github', category: 'IT/编程', config: { mode: 'trending', since: 'daily' } },
+  { key: 'gh-openai-py', name: 'GitHub: openai/openai-python Releases', type: 'github', category: 'AI/大模型', config: { mode: 'releases', repo: 'openai/openai-python' } },
+  { key: 'reddit-localllama', name: 'Reddit: r/LocalLLaMA', type: 'reddit', category: 'AI/大模型', config: { subreddit: 'LocalLLaMA', sort: 'hot', includeComments: true } },
+  { key: 'reddit-ml', name: 'Reddit: r/MachineLearning', type: 'reddit', category: 'AI/大模型', config: { subreddit: 'MachineLearning', sort: 'top', includeComments: true } },
 ];
 
 type SourceFilterTab = 'all' | 'healthy' | 'failing' | 'paused';
@@ -98,6 +102,14 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   const [formTelegramChannel, setFormTelegramChannel] = useState('');
   const [formTelegramMode, setFormTelegramMode] = useState<'public_preview' | 'bot_api'>('public_preview');
   const [formFeedlyStream, setFormFeedlyStream] = useState('user/global.all');
+  const [formGithubMode, setFormGithubMode] = useState<'releases' | 'trending' | 'user_events'>('releases');
+  const [formGithubRepo, setFormGithubRepo] = useState('');
+  const [formGithubLang, setFormGithubLang] = useState('');
+  const [formGithubSince, setFormGithubSince] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [formGithubUser, setFormGithubUser] = useState('');
+  const [formRedditSub, setFormRedditSub] = useState('');
+  const [formRedditSort, setFormRedditSort] = useState<'hot' | 'top' | 'new' | 'rising'>('hot');
+  const [formRedditComments, setFormRedditComments] = useState(true);
   const [formSchedule, setFormSchedule] = useState('*/15 * * * *');
   const [formQuality, setFormQuality] = useState(0.85);
   const [formError, setFormError] = useState<string | null>(null);
@@ -120,6 +132,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   const [credFeedlyToken, setCredFeedlyToken] = useState('');
   const [credTgBotToken, setCredTgBotToken] = useState('');
   const [credYtApiKey, setCredYtApiKey] = useState('');
+  const [credGithubToken, setCredGithubToken] = useState('');
   const [savingCreds, setSavingCreds] = useState(false);
 
   const openCreateModal = () => {
@@ -134,6 +147,14 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
     setFormTelegramChannel('');
     setFormTelegramMode('public_preview');
     setFormFeedlyStream('user/global.all');
+    setFormGithubMode('releases');
+    setFormGithubRepo('');
+    setFormGithubLang('');
+    setFormGithubSince('daily');
+    setFormGithubUser('');
+    setFormRedditSub('');
+    setFormRedditSort('hot');
+    setFormRedditComments(true);
     setFormSchedule('*/15 * * * *');
     setFormQuality(0.85);
     setFormError(null);
@@ -154,6 +175,22 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
     setFormTelegramChannel(String(s.config.channel || s.config.username || ''));
     setFormTelegramMode(s.config.mode === 'bot_api' ? 'bot_api' : 'public_preview');
     setFormFeedlyStream(String(s.config.streamId || 'user/global.all'));
+    setFormGithubMode(
+      s.config.mode === 'trending' || s.config.mode === 'user_events' ? s.config.mode : 'releases'
+    );
+    setFormGithubRepo(String(s.config.repo || ''));
+    setFormGithubLang(String(s.config.language || ''));
+    setFormGithubSince(
+      s.config.since === 'weekly' || s.config.since === 'monthly' ? s.config.since : 'daily'
+    );
+    setFormGithubUser(String(s.config.username || ''));
+    setFormRedditSub(String(s.config.subreddit || ''));
+    setFormRedditSort(
+      s.config.sort === 'top' || s.config.sort === 'new' || s.config.sort === 'rising'
+        ? s.config.sort
+        : 'hot'
+    );
+    setFormRedditComments(s.config.includeComments !== false);
     setFormSchedule(s.schedule || '*/15 * * * *');
     setFormQuality(s.qualityRating || 0.85);
     setFormError(null);
@@ -179,6 +216,26 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
     }
     if (formType === 'x') {
       return { username: formTelegramChannel.trim().replace(/^@/, '') };
+    }
+    if (formType === 'github') {
+      if (formGithubMode === 'trending') {
+        return {
+          mode: 'trending',
+          ...(formGithubLang.trim() ? { language: formGithubLang.trim().toLowerCase() } : {}),
+          since: formGithubSince,
+        };
+      }
+      if (formGithubMode === 'user_events') {
+        return { mode: 'user_events', username: formGithubUser.trim().replace(/^@/, '') };
+      }
+      return { mode: 'releases', repo: formGithubRepo.trim() };
+    }
+    if (formType === 'reddit') {
+      return {
+        subreddit: formRedditSub.trim().replace(/^\/?r\//i, ''),
+        sort: formRedditSort,
+        includeComments: formRedditComments,
+      };
     }
     return {};
   };
@@ -304,7 +361,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
           type: preset.type,
           name: preset.name,
           category: preset.category,
-          config: { url: preset.url },
+          config: preset.config,
           schedule: '*/15 * * * *',
           enabled: true,
         }),
@@ -332,7 +389,15 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
       if (filterTab === 'healthy' && (!s.enabled || isSourceFailing(s))) return false;
       if (filterTab === 'paused' && s.enabled) return false;
       if (q) {
-        const target = String(s.config.url || s.config.channel || s.config.channel_id || '').toLowerCase();
+        const target = String(
+          s.config.url ||
+            s.config.channel ||
+            s.config.channel_id ||
+            s.config.repo ||
+            s.config.subreddit ||
+            s.config.username ||
+            ''
+        ).toLowerCase();
         if (
           !s.name.toLowerCase().includes(q) &&
           !s.category.toLowerCase().includes(q) &&
@@ -502,6 +567,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
           ...(credFeedlyToken.trim() ? { feedlyToken: credFeedlyToken.trim() } : {}),
           ...(credTgBotToken.trim() ? { telegramBotToken: credTgBotToken.trim() } : {}),
           ...(credYtApiKey.trim() ? { youtubeApiKey: credYtApiKey.trim() } : {}),
+          ...(credGithubToken.trim() ? { githubToken: credGithubToken.trim() } : {}),
         }),
       });
       setCredEmailPass('');
@@ -509,6 +575,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
       setCredFeedlyToken('');
       setCredTgBotToken('');
       setCredYtApiKey('');
+      setCredGithubToken('');
       setShowCredsModal(false);
       setLastReportMsg('平台凭据已加密保存至本地服务端，现在可同步对应订阅源。');
       await onRefresh();
@@ -524,6 +591,19 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
     if (s.type === 'telegram') return s.config.mode === 'bot_api' ? 'Telegram Bot API' : `@${String(s.config.channel || '')}`;
     if (s.type === 'x') return `@${String(s.config.username || '')}`;
     if (s.type === 'feedly') return String(s.config.streamId || 'user/global.all');
+    if (s.type === 'github') {
+      const mode = String(s.config.mode || 'releases');
+      if (mode === 'trending') {
+        return `GitHub Trending${s.config.language ? ` (${String(s.config.language)})` : ''} · ${String(s.config.since || 'daily')}`;
+      }
+      if (mode === 'user_events') return `GitHub @${String(s.config.username || '')}`;
+      return `github.com/${String(s.config.repo || '')}/releases`;
+    }
+    if (s.type === 'reddit') {
+      return `r/${String(s.config.subreddit || '')} (${String(s.config.sort || 'hot')})${
+        s.config.includeComments !== false ? ' · 含热评' : ''
+      }`;
+    }
     return '';
   };
 
@@ -536,7 +616,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             情报抓取来源管理（{sources.length}）
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-            支持 RSS/Atom/JSON Feed、新闻网站（自动发现 RSS + HTML 抽取）、YouTube、Telegram、Email IMAP、Feedly、X 与 OPML 导入。
+            支持 RSS/Atom/JSON Feed、新闻网站、GitHub（Releases / Trending）、Reddit（含热评）、YouTube、Telegram、Email IMAP、Feedly、X 与 OPML 批量导入。
           </p>
         </div>
 
@@ -614,7 +694,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
         <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
-              一键订阅常用真实公开情报源（RSS / Atom）
+              一键订阅常用公开情报源（RSS / GitHub / Reddit）
             </h3>
             <button
               type="button"
@@ -626,19 +706,41 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {PRESET_SOURCES.map((p) => {
-              const exists = sources.some(
-                (s) => String(s.config?.url || '').toLowerCase() === p.url.toLowerCase()
-              );
+              const exists = sources.some((s) => {
+                if (s.type !== p.type) return false;
+                if (p.type === 'rss') {
+                  return (
+                    String(s.config?.url || '').toLowerCase() ===
+                    String(p.config.url || '').toLowerCase()
+                  );
+                }
+                if (p.type === 'github') {
+                  return (
+                    String(s.config?.mode || '') === String(p.config.mode || '') &&
+                    String(s.config?.repo || '').toLowerCase() ===
+                      String(p.config.repo || '').toLowerCase()
+                  );
+                }
+                if (p.type === 'reddit') {
+                  return (
+                    String(s.config?.subreddit || '').toLowerCase() ===
+                    String(p.config.subreddit || '').toLowerCase()
+                  );
+                }
+                return s.name === p.name;
+              });
               return (
                 <div
-                  key={p.url}
+                  key={p.key}
                   className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-[#FAFAF8] dark:bg-neutral-900/60 p-3 flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
                       {p.name}
                     </div>
-                    <div className="text-[11px] text-neutral-500 truncate">{p.category}</div>
+                    <div className="text-[11px] text-neutral-500 truncate">
+                      {formatSourceTypeLabel(p.type)} · {p.category}
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -972,6 +1074,8 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
                   >
                     <option value="rss">RSS / Atom / JSON Feed</option>
                     <option value="news_site">新闻网站 / 博客（自动发现 RSS）</option>
+                    <option value="github">GitHub（Releases / Trending / 用户动态）</option>
+                    <option value="reddit">Reddit 板块（含高赞评论）</option>
                     <option value="youtube">YouTube 频道</option>
                     <option value="telegram">Telegram 频道</option>
                     <option value="email">Email (IMAP)</option>
@@ -1148,6 +1252,145 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
                       className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
                     />
                   </div>
+                </div>
+              )}
+
+              {formType === 'github' && (
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor="src-gh-mode" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                      GitHub 抓取模式
+                    </label>
+                    <select
+                      id="src-gh-mode"
+                      value={formGithubMode}
+                      onChange={(e) =>
+                        setFormGithubMode(e.target.value as 'releases' | 'trending' | 'user_events')
+                      }
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      <option value="releases">仓库版本发布（Releases）</option>
+                      <option value="trending">GitHub Trending 热门榜单</option>
+                      <option value="user_events">开发者公开动态（User Events）</option>
+                    </select>
+                  </div>
+
+                  {formGithubMode === 'releases' && (
+                    <div>
+                      <label htmlFor="src-gh-repo" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                        仓库名称（owner/repo，可选在平台凭据中配置 GitHub Token 提升配额）
+                      </label>
+                      <input
+                        id="src-gh-repo"
+                        type="text"
+                        required
+                        value={formGithubRepo}
+                        onChange={(e) => setFormGithubRepo(e.target.value)}
+                        placeholder="openai/openai-python"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  )}
+
+                  {formGithubMode === 'trending' && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="src-gh-lang" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                          编程语言（留空为全部语言）
+                        </label>
+                        <input
+                          id="src-gh-lang"
+                          type="text"
+                          value={formGithubLang}
+                          onChange={(e) => setFormGithubLang(e.target.value)}
+                          placeholder="python / typescript / rust"
+                          className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="src-gh-since" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                          时间范围
+                        </label>
+                        <select
+                          id="src-gh-since"
+                          value={formGithubSince}
+                          onChange={(e) =>
+                            setFormGithubSince(e.target.value as 'daily' | 'weekly' | 'monthly')
+                          }
+                          className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="daily">今日热门 (daily)</option>
+                          <option value="weekly">本周热门 (weekly)</option>
+                          <option value="monthly">本月热门 (monthly)</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  {formGithubMode === 'user_events' && (
+                    <div>
+                      <label htmlFor="src-gh-user" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                        GitHub 用户名
+                      </label>
+                      <input
+                        id="src-gh-user"
+                        type="text"
+                        required
+                        value={formGithubUser}
+                        onChange={(e) => setFormGithubUser(e.target.value)}
+                        placeholder="karpathy"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {formType === 'reddit' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="src-reddit-sub" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                        Subreddit 板块名（不含 r/）
+                      </label>
+                      <input
+                        id="src-reddit-sub"
+                        type="text"
+                        required
+                        value={formRedditSub}
+                        onChange={(e) => setFormRedditSub(e.target.value)}
+                        placeholder="LocalLLaMA"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm font-mono text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="src-reddit-sort" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                        排序方式
+                      </label>
+                      <select
+                        id="src-reddit-sort"
+                        value={formRedditSort}
+                        onChange={(e) =>
+                          setFormRedditSort(e.target.value as 'hot' | 'top' | 'new' | 'rising')
+                        }
+                        className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="hot">热门 (hot)</option>
+                        <option value="top">高赞 (top)</option>
+                        <option value="new">最新 (new)</option>
+                        <option value="rising">飙升 (rising)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs text-neutral-700 dark:text-neutral-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formRedditComments}
+                      onChange={(e) => setFormRedditComments(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-teal-700"
+                    />
+                    同时抓取热门帖子的高赞社区讨论（Top Comments）用于 AI 综合分析
+                  </label>
                 </div>
               )}
 
@@ -1373,6 +1616,20 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
                   value={credYtApiKey}
                   onChange={(e) => setCredYtApiKey(e.target.value)}
                   placeholder={credentialsStatus?.hasYoutubeApiKey ? '已保存，留空不修改' : 'AIza...'}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cred-gh-token" className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                  GitHub Personal Access Token（可选，提高 Releases / API 配额）{credentialsStatus?.hasGithubToken ? '（已配置）' : ''}
+                </label>
+                <input
+                  id="cred-gh-token"
+                  type="password"
+                  value={credGithubToken}
+                  onChange={(e) => setCredGithubToken(e.target.value)}
+                  placeholder={credentialsStatus?.hasGithubToken ? '已保存，留空不修改' : 'ghp_... / github_pat_...'}
                   className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-[#FAFAF8] dark:bg-neutral-900 px-3 py-2 text-xs font-mono text-neutral-900 dark:text-neutral-100"
                 />
               </div>

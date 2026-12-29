@@ -9,13 +9,20 @@ import {
   parseOpmlFeedsDetailed,
   validateLlmBaseUrl,
 } from './src/core/llmConfig';
+import {
+  formatDigestToMarkdown,
+  matchItemToProfile,
+  sanitizeEditorialProfile,
+} from './src/core/profiles';
 import { applyFeedbackToProfile, type FeedbackSignal } from './src/core/ranking';
 import { searchIntelItems } from './src/core/search';
 import type {
   AppSettings,
+  EditorialProfile,
   EmbeddingMode,
   IntelSource,
   InterestProfile,
+  ItemHistoryContext,
   LlmProviderId,
   ProxyProtocol,
   RankingWeights,
@@ -39,14 +46,17 @@ import {
   getCategoryStatsSql,
   getConnectorCredentialsStatus,
   getDb,
+  getEditorialProfiles,
   getInterestProfile,
   getItemById,
   getPublicLlmConfig,
+  getPublicMcpConfig,
   getPublicNotificationConfig,
   getPublicProxyConfig,
   getRankingWeights,
   getRelatedItemsSql,
   getSetting,
+  getStoredMcpToken,
   getWorkspaceStatsSql,
   insertSource,
   listAllItems,
@@ -56,19 +66,26 @@ import {
   loadEmbeddingsMap,
   queryItemsPaginated,
   renameCategory,
+  resetEditorialProfiles,
   resetToSeedData,
   saveConnectorSecrets,
+  saveEditorialProfiles,
   saveEmbedding,
   saveLlmConfig,
+  saveMcpConfig,
   saveNotificationConfig,
   saveProxyConfig,
   setSetting,
   updateItemState,
 } from './src/server/db';
+import { handleMcpJsonRpc } from './src/server/mcp';
 import {
   batchEnrichItems,
+  enrichItemFullTextAndComments,
+  findHistoricalContextForItem,
   generateDailyDigest,
   recomputeAllItemScores,
+  runTwoStageFunnel,
   syncSingleSource,
   validateSourcesBatch,
 } from './src/server/pipeline';
@@ -156,6 +173,25 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
     return;
   }
   next();
+}
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isMcpAuthorized(req: Request, storedToken: string): boolean {
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (storedToken) {
+    if (bearer && timingSafeMatch(bearer, storedToken)) return true;
+    const cookies = parseCookies(req);
+    if (cookies.beacon_session && activeSessions.has(cookies.beacon_session)) return true;
+    return false;
+  }
+  return isAuthenticated(req);
 }
 
 function checkRateLimit(ip: string): boolean {
@@ -286,6 +322,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     const unreadOnly = req.query.unread === 'true';
     const category = req.query.category ? String(req.query.category) : '';
     const sourceId = req.query.sourceId ? String(req.query.sourceId) : '';
+    const profileId = req.query.profileId ? String(req.query.profileId) : '';
+    const hideFiltered = req.query.hideFiltered === 'true' || req.query.hideFiltered === '1';
     const topic = req.query.topic ? String(req.query.topic) : '';
     const sort = String(req.query.sort || 'score'); // score | latest
     const q = req.query.q ? String(req.query.q).trim() : '';
@@ -300,6 +338,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       unreadOnly,
       category,
       sourceId,
+      profileId,
+      hideFiltered,
       topic,
       q,
       dateFilter,
@@ -349,6 +389,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ item: updated });
   });
 
+  app.post('/api/items/:id/fetch-fulltext', requireAuth, async (req, res) => {
+    try {
+      const updated = await enrichItemFullTextAndComments(String(req.params.id));
+      res.json({ item: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '原文正文抓取失败' });
+    }
+  });
+
   app.post('/api/items/:id/enrich', requireAuth, async (req, res) => {
     const item = getItemById(db, String(req.params.id));
     if (!item) {
@@ -357,20 +406,39 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     }
     try {
       const profile = getInterestProfile(db);
+      const editorialProfiles = getEditorialProfiles(db);
+      const matchedProfile = matchItemToProfile(item, editorialProfiles);
+      const historicalItems = findHistoricalContextForItem(item, 3);
+      const allowFallback = Boolean(req.body?.allowFallback);
+
       const enriched = await enrichItemContent(
         {
           title: item.title,
           cleanContent: item.cleanContent || item.rawContent || item.title,
           sourceName: item.sourceName,
           sourceCategory: item.primaryCategory,
+          existingTopics: item.topics,
+          profile: matchedProfile,
+          historicalItems,
+          communityComments: item.communityComments,
         },
         profile,
-        { strict: true }
+        { strict: !allowFallback }
       );
+
+      const historyContextObj: ItemHistoryContext | null =
+        enriched.historyContextSummary && historicalItems.length > 0
+          ? {
+              summary: enriched.historyContextSummary,
+              relatedItems: historicalItems,
+              updatedAt: new Date().toISOString(),
+            }
+          : item.historyContext ?? null;
+
       db.prepare(
         `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
          topics = ?, entities = ?, why_recommended = ?, reading_time_min = ?,
-         ai_score = ?, ai_score_reason = ?, ai_enriched = ? WHERE id = ?`
+         ai_score = ?, ai_score_reason = ?, ai_enriched = ?, profile_id = ?, history_context = ? WHERE id = ?`
       ).run(
         enriched.summary,
         JSON.stringify(enriched.keyPoints),
@@ -383,6 +451,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
         enriched.aiScore,
         enriched.aiScoreReason,
         enriched.usedAi ? 1 : 0,
+        matchedProfile.id,
+        historyContextObj ? JSON.stringify(historyContextObj) : '',
         item.id
       );
 
@@ -717,6 +787,96 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json(result);
   });
 
+  app.post('/api/items/funnel-run', requireAuth, async (req, res) => {
+    try {
+      const screenLimit = Number(req.body?.screenLimit || 40);
+      const enrichLimit = Number(req.body?.enrichLimit || 12);
+      const concurrency = Number(req.body?.concurrency || 4);
+      const allowFallback = req.body?.allowFallback !== false;
+      const forceRescreen = Boolean(req.body?.forceRescreen);
+      const result = await runTwoStageFunnel({
+        screenLimit,
+        enrichLimit,
+        concurrency,
+        allowFallback,
+        forceRescreen,
+      });
+      res.json({ result, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '两阶段 AI 漏斗运行失败' });
+    }
+  });
+
+  // Editorial Profiles CRUD
+  app.get('/api/profiles', requireAuth, (_req, res) => {
+    res.json({ profiles: getEditorialProfiles(db) });
+  });
+
+  app.post('/api/profiles', requireAuth, (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        profile?: Partial<EditorialProfile>;
+        profiles?: Array<Partial<EditorialProfile>>;
+      } & Partial<EditorialProfile>;
+      if (Array.isArray(body.profiles)) {
+        const saved = saveEditorialProfiles(
+          db,
+          body.profiles.map((p, idx) => sanitizeEditorialProfile(p, idx))
+        );
+        res.json({ profiles: saved });
+        return;
+      }
+      const rawProfile =
+        body.profile && typeof body.profile === 'object'
+          ? body.profile
+          : typeof body.name === 'string' && body.name.trim()
+            ? body
+            : null;
+      if (!rawProfile) {
+        res.status(400).json({ error: '请提供有效的 Editorial Profile 配置' });
+        return;
+      }
+      const current = getEditorialProfiles(db);
+      const incoming = sanitizeEditorialProfile(rawProfile, current.length);
+      const existingIdx = current.findIndex((p) => p.id === incoming.id);
+      const next =
+        existingIdx >= 0
+          ? current.map((p, i) => (i === existingIdx ? { ...incoming, isBuiltIn: p.isBuiltIn } : p))
+          : [...current, { ...incoming, isBuiltIn: false }];
+      const saved = saveEditorialProfiles(db, next);
+      res.status(existingIdx >= 0 ? 200 : 201).json({
+        profile: saved.find((p) => p.id === incoming.id) ?? incoming,
+        profiles: saved,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '保存处理模板失败' });
+    }
+  });
+
+  app.delete('/api/profiles/:id', requireAuth, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const current = getEditorialProfiles(db);
+    const target = current.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: '处理模板不存在' });
+      return;
+    }
+    if (target.isBuiltIn) {
+      res.status(400).json({ error: '内置场景模板不可删除，您可以禁用或修改其规则' });
+      return;
+    }
+    const saved = saveEditorialProfiles(
+      db,
+      current.filter((p) => p.id !== id)
+    );
+    res.json({ profiles: saved });
+  });
+
+  app.post('/api/profiles/reset', requireAuth, (_req, res) => {
+    const profiles = resetEditorialProfiles(db);
+    res.json({ profiles });
+  });
+
   // Credentials Vault API (encrypted at rest; never returns raw secrets)
   app.get('/api/credentials', requireAuth, (_req, res) => {
     res.json({ credentialsStatus: getConnectorCredentialsStatus(db) });
@@ -730,6 +890,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       telegramBotToken: string;
       emailUser: string;
       emailPassword: string;
+      githubToken: string;
     }>;
     const credentialsStatus = saveConnectorSecrets(db, body);
     res.json({ credentialsStatus });
@@ -803,16 +964,88 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
     res.json({ digest: digests[0] ?? null });
   });
 
+  app.get('/api/digests/:id/markdown', requireAuth, (req, res) => {
+    const id = String(req.params.id || '');
+    const lang = req.query.lang === 'bilingual' ? 'bilingual' : 'zh';
+    const digests = listDigests(db, 30);
+    const target = id === 'latest' ? digests[0] : digests.find((d) => d.id === id);
+    if (!target) {
+      res.status(404).json({ error: '未找到指定简报' });
+      return;
+    }
+    const md = formatDigestToMarkdown(target, { lang });
+    const dateSlug = target.generatedAt.slice(0, 10);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="BeaconDesk-Digest-${dateSlug}.md"`);
+    res.send(md);
+  });
+
   app.post('/api/digests/generate', requireAuth, async (req, res) => {
+    const settings = getAppSettings(db);
+    const bilingual =
+      typeof req.body?.bilingual === 'boolean' ? req.body.bilingual : Boolean(settings.digestBilingual);
     if (req.body?.enrichFirst) {
       try {
-        await batchEnrichItems(16, { concurrency: 4 });
+        if (settings.twoStageFunnelEnabled !== false) {
+          await runTwoStageFunnel({ screenLimit: 40, enrichLimit: 12, concurrency: 4, allowFallback: true });
+        } else {
+          await batchEnrichItems(16, { concurrency: 4 });
+        }
       } catch {
         // Proceed cleanly to digest synthesis
       }
     }
-    const digest = await generateDailyDigest();
+    const digest = await generateDailyDigest({ bilingual });
     res.json({ digest });
+  });
+
+  // Built-in MCP Server (JSON-RPC 2.0 over HTTP)
+  app.get('/api/mcp/config', requireAuth, (_req, res) => {
+    res.json({ mcpConfig: getPublicMcpConfig(db) });
+  });
+
+  app.patch('/api/mcp/config', requireAuth, (req, res) => {
+    const body = (req.body || {}) as Partial<{
+      enabled: boolean;
+      rotateToken: boolean;
+      clearToken: boolean;
+      customToken: string;
+    }>;
+    const result = saveMcpConfig(db, body);
+    res.json({ mcpConfig: result.config, plainToken: result.plainToken });
+  });
+
+  app.post('/api/mcp', async (req, res) => {
+    const cfg = getPublicMcpConfig(db);
+    if (!cfg.enabled) {
+      res.status(503).json({
+        jsonrpc: '2.0',
+        id: req.body?.id ?? null,
+        error: { code: -32000, message: 'BeaconDesk MCP Server is disabled in settings.' },
+      });
+      return;
+    }
+    const storedToken = getStoredMcpToken(db);
+    if (!isMcpAuthorized(req, storedToken)) {
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: req.body?.id ?? null,
+        error: { code: -32001, message: 'Unauthorized: invalid or missing MCP Bearer token.' },
+      });
+      return;
+    }
+
+    const out = await handleMcpJsonRpc(db, req.body, {
+      triggerBackgroundSync: (concurrency) => {
+        const run = startTrackedConcurrentSync({ concurrency });
+        return {
+          started: run.started,
+          alreadyRunning: run.alreadyRunning,
+          totalSources: run.progress.total,
+        };
+      },
+    });
+    res.status(out.status).json(out.body);
   });
 
   // Search & RAG Q&A
@@ -954,6 +1187,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       notificationConfig: getPublicNotificationConfig(db),
       proxyConfig: getPublicProxyConfig(db),
       credentialsStatus: getConnectorCredentialsStatus(db),
+      profiles: getEditorialProfiles(db),
+      mcpConfig: getPublicMcpConfig(db),
       scheduler: getSchedulerStatus(),
     });
   });
@@ -1054,6 +1289,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<{
       notificationConfig: getPublicNotificationConfig(db),
       proxyConfig: getPublicProxyConfig(db),
       credentialsStatus: getConnectorCredentialsStatus(db),
+      profiles: getEditorialProfiles(db),
+      mcpConfig: getPublicMcpConfig(db),
       scheduler: getSchedulerStatus(),
     });
   });

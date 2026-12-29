@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Loader2, Sparkles } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Filter, Loader2, Sparkles } from 'lucide-react';
 import { LLM_PROVIDER_PRESETS } from '../core/llmConfig';
-import type { JobRecord, LlmConfigPublic, UsageStats } from '../core/types';
+import type { JobRecord, LlmConfigPublic, TwoStageFunnelResult, UsageStats } from '../core/types';
 import type { SchedulerStatus } from '../server/scheduler';
 import { apiRequest } from '../utils/api';
 import { formatRelativeTime } from '../utils/format';
@@ -24,6 +24,8 @@ export const StatusView: React.FC<StatusViewProps> = ({
   onGoToSettings,
 }) => {
   const [enrichingBatch, setEnrichingBatch] = useState(false);
+  const [runningFunnel, setRunningFunnel] = useState(false);
+  const [funnelResult, setFunnelResult] = useState<TwoStageFunnelResult | null>(null);
   const [batchMsg, setBatchMsg] = useState<string | null>(null);
 
   const budgetPct = stats
@@ -58,6 +60,24 @@ export const StatusView: React.FC<StatusViewProps> = ({
     }
   };
 
+  const handleRunFunnel = async () => {
+    setRunningFunnel(true);
+    setBatchMsg(null);
+    setFunnelResult(null);
+    try {
+      const res = await apiRequest<{ result: TwoStageFunnelResult }>('/api/items/funnel-run', {
+        method: 'POST',
+        body: JSON.stringify({ screenLimit: 40, enrichLimit: 12, allowFallback: true }),
+      });
+      setFunnelResult(res.result);
+      await onRefresh();
+    } catch (err) {
+      setBatchMsg(err instanceof Error ? err.message : '两阶段 AI 漏斗运行失败');
+    } finally {
+      setRunningFunnel(false);
+    }
+  };
+
   const presetLabel = llmConfig
     ? LLM_PROVIDER_PRESETS[llmConfig.provider]?.label || llmConfig.provider
     : '未配置';
@@ -70,26 +90,56 @@ export const StatusView: React.FC<StatusViewProps> = ({
             运行状态、调度器与任务队列
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-            监控定时同步调度、AI 接口状态、死信隔离队列及本月 LLM 预算消耗。
+            监控定时同步调度、两阶段 AI 漏斗筛选、死信隔离队列及本月 LLM 预算消耗。
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={handleRunFunnel}
+            disabled={runningFunnel || enrichingBatch}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            {runningFunnel ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {runningFunnel ? '漏斗初筛与精炼中...' : '运行两阶段 AI 漏斗 (40→12)'}
+          </button>
+
           <button
             type="button"
             onClick={handleBatchEnrich}
-            disabled={enrichingBatch}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap"
+            disabled={enrichingBatch || runningFunnel}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-3.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             {enrichingBatch ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             ) : (
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <Sparkles className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
             )}
             批量 AI 提炼与打分 (30条)
           </button>
         </div>
       </div>
+
+      {funnelResult && (
+        <div
+          role="status"
+          className="rounded-xl border border-teal-200 dark:border-teal-900 bg-teal-50/60 dark:bg-teal-950/30 px-4 py-3 text-xs text-teal-950 dark:text-teal-100 space-y-1"
+        >
+          <div className="font-semibold tabular-nums">
+            两阶段 AI 漏斗完成：Stage-1 初筛 {funnelResult.screened} 条 → 通过 {funnelResult.passed} 条 · 过滤低分噪音 {funnelResult.filteredOut} 条 · Stage-2 深度精炼 {funnelResult.enriched} 条
+            {funnelResult.failed > 0 ? ` · 失败 ${funnelResult.failed} 条` : ''}
+          </div>
+          <div className="text-[11px] opacity-80">
+            执行引擎：{funnelResult.usedAi ? `LLM (${funnelResult.modelUsed})` : '本地规则初筛 + 结构化提炼'}
+            {funnelResult.lastError ? ` · 备注：${funnelResult.lastError}` : ''}
+          </div>
+        </div>
+      )}
 
       {batchMsg && (
         <div
@@ -218,7 +268,13 @@ export const StatusView: React.FC<StatusViewProps> = ({
                     )}
                   </td>
                   <td className="py-2.5 px-4 text-neutral-600 dark:text-neutral-400 whitespace-nowrap">
-                    {job.type === 'sync' ? '源同步' : job.type === 'digest' ? '简报生成' : job.type}
+                    {job.type === 'sync'
+                      ? '源同步'
+                      : job.type === 'digest'
+                        ? '简报生成'
+                        : job.type === 'enrich'
+                          ? 'AI 漏斗/精炼'
+                          : job.type}
                   </td>
                   <td className="py-2.5 px-4 whitespace-nowrap">
                     {job.status === 'success' ? (

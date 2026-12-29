@@ -8,6 +8,9 @@ import { closeDb } from './db';
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beacondesk-test-'));
 process.env.BEACON_DATA_DIR = tempDir;
 process.env.BEACON_EMBEDDED = '1';
+delete process.env.GEMINI_API_KEY;
+delete process.env.DEEPSEEK_API_KEY;
+delete process.env.OPENAI_API_KEY;
 
 test('Server API: 688-feed OPML import + dedup, batch invalid delete, category CRUD, AI auto-organize, and digest synthesis', async () => {
   const { startServer } = await import('../../server');
@@ -472,6 +475,321 @@ test('Server API: 688-feed OPML import + dedup, batch invalid delete, category C
       (it) => typeof it.aiScore === 'number' && it.aiScore > 0 && !!it.aiScoreReason
     ).length;
     assert.ok(scoredCount >= 12, `Expected at least 12 scored items, got ${scoredCount}`);
+
+    // 9. Editorial Profiles CRUD & reset
+    const profilesListRes = await fetch(`${baseUrl}/api/profiles`);
+    assert.equal(profilesListRes.status, 200);
+    const profilesListJson = (await profilesListRes.json()) as {
+      profiles: Array<{ id: string; isBuiltIn?: boolean }>;
+    };
+    assert.ok(profilesListJson.profiles.length >= 4);
+    assert.ok(profilesListJson.profiles.some((p) => p.id === 'tech-news'));
+
+    const createProfileRes = await fetch(`${baseUrl}/api/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'robotics-watch',
+        name: '具身智能观察',
+        description: '聚焦机器人与硬件工程突破',
+        matchCategories: ['硬件/机器人'],
+        matchKeywords: ['robotics', 'actuator'],
+        minScoreThreshold: 7.0,
+        digestQuota: 5,
+        scoringRubric: '优先实测硬件进展',
+        enrichmentGuidance: '拆解核心传感与控制方案',
+      }),
+    });
+    assert.equal(createProfileRes.status, 201);
+
+    // Built-in profile cannot be deleted
+    const delBuiltinRes = await fetch(`${baseUrl}/api/profiles/tech-news`, { method: 'DELETE' });
+    assert.equal(delBuiltinRes.status, 400);
+
+    // Custom profile can be deleted
+    const delCustomRes = await fetch(`${baseUrl}/api/profiles/robotics-watch`, { method: 'DELETE' });
+    assert.equal(delCustomRes.status, 200);
+
+    // 10. Two-Stage AI Funnel (Stage-1 screening + noise filtering + Stage-2 enrichment + historyContext)
+    insertItem(db, {
+      id: 'clickbait-noise-item',
+      sourceId: benchSource.id,
+      sourceName: benchSource.name,
+      sourceType: benchSource.type,
+      externalId: 'cb-noise-1',
+      url: 'https://example.org/clickbait-noise',
+      canonicalUrl: 'https://example.org/clickbait-noise',
+      title: '震惊！！万万没想到！！这10个秘密你必须转发！！',
+      author: 'Spam',
+      publishedAt: new Date(now - 60_000).toISOString(),
+      fetchedAt: new Date(now - 60_000).toISOString(),
+      language: 'zh',
+      contentType: 'article',
+      rawContent: '震惊！转发！',
+      cleanContent: '震惊！转发！',
+      summary: '标题党内容',
+      keyPoints: [],
+      categories: [{ name: '其他', confidence: 0.5 }],
+      primaryCategory: '其他',
+      topics: [],
+      entities: [],
+      whyRecommended: '',
+      readingTimeMin: 1,
+      contentHash: 'hash-cb-noise',
+      simhash: 'ffffffffffffffff',
+      clusterId: 'cluster-cb-noise',
+      qualityScore: 0.15,
+      computedScore: 0.2,
+      status: 'ready',
+      duplicateSources: [],
+      read: false,
+      saved: false,
+      hidden: false,
+      rating: null,
+      note: '',
+      readAt: null,
+    });
+
+    const funnelRes = await fetch(`${baseUrl}/api/items/funnel-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ screenLimit: 40, enrichLimit: 8, allowFallback: true }),
+    });
+    assert.equal(funnelRes.status, 200);
+    const funnelJson = (await funnelRes.json()) as {
+      result: { screened: number; passed: number; filteredOut: number; enriched: number };
+    };
+    assert.ok(funnelJson.result.screened >= 1);
+    assert.ok(funnelJson.result.passed >= 1);
+    assert.ok(funnelJson.result.filteredOut >= 1, 'Expected clickbait item to be filtered out in Stage-1');
+    assert.ok(funnelJson.result.enriched >= 1);
+
+    const cbDetailRes = await fetch(`${baseUrl}/api/items/clickbait-noise-item`);
+    const cbDetail = (await cbDetailRes.json()) as {
+      item: { stage1Score?: number; stage1Passed?: boolean };
+    };
+    assert.equal(cbDetail.item.stage1Passed, false);
+    assert.ok(typeof cbDetail.item.stage1Score === 'number' && cbDetail.item.stage1Score < 6);
+
+    const hideFilteredRes = await fetch(`${baseUrl}/api/items?view=inbox&hideFiltered=1&limit=100`);
+    const hideFilteredJson = (await hideFilteredRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    assert.ok(
+      !hideFilteredJson.items.some((it) => it.id === 'clickbait-noise-item'),
+      'hideFiltered=1 should hide items that failed Stage-1 screening'
+    );
+
+    // 11. GitHub & Reddit Connectors validation + Full-text HTML extraction & SSRF block
+    const ghCreateRes = await fetch(`${baseUrl}/api/sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'github',
+        name: 'OpenAI Python Releases',
+        category: 'AI/大模型',
+        config: { mode: 'releases', repo: 'openai/openai-python' },
+      }),
+    });
+    assert.equal(ghCreateRes.status, 201);
+
+    const ghBadRes = await fetch(`${baseUrl}/api/sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'github',
+        name: 'Bad GitHub Repo',
+        category: 'IT/编程',
+        config: { mode: 'releases', repo: 'invalid-repo-format' },
+      }),
+    });
+    assert.equal(ghBadRes.status, 400);
+
+    const redditCreateRes = await fetch(`${baseUrl}/api/sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'reddit',
+        name: 'r/LocalLLaMA',
+        category: 'AI/大模型',
+        config: { subreddit: 'LocalLLaMA', sort: 'hot', includeComments: true },
+      }),
+    });
+    assert.equal(redditCreateRes.status, 201);
+
+    const { extractArticleTextFromHtml, extractHnItemIdFromText } = await import('./connectors');
+    const extractedBody = extractArticleTextFromHtml(
+      '<html><body><nav>Menu</nav><article><h1>Title</h1><p>This is a real engineering article paragraph with substantial technical details on distributed consensus.</p><p>Second paragraph covering WAL replication and benchmarks.</p></article><footer>Footer</footer></body></html>'
+    );
+    assert.ok(extractedBody.includes('distributed consensus'));
+    assert.ok(!extractedBody.includes('Menu'));
+    assert.equal(
+      extractHnItemIdFromText('https://example.org/post', 'Comments: https://news.ycombinator.com/item?id=41234567'),
+      '41234567'
+    );
+
+    // SSRF protection on full-text extraction endpoint
+    insertItem(db, {
+      id: 'ssrf-item-test',
+      sourceId: benchSource.id,
+      sourceName: benchSource.name,
+      sourceType: benchSource.type,
+      externalId: 'ssrf-ext',
+      url: 'http://127.0.0.1:8080/internal-secret',
+      canonicalUrl: 'http://127.0.0.1:8080/internal-secret',
+      title: 'Internal SSRF Test',
+      author: 'Test',
+      publishedAt: new Date(now).toISOString(),
+      fetchedAt: new Date(now).toISOString(),
+      language: 'en',
+      contentType: 'article',
+      rawContent: '',
+      cleanContent: '',
+      summary: 'test',
+      keyPoints: [],
+      categories: [],
+      primaryCategory: '其他',
+      topics: [],
+      entities: [],
+      whyRecommended: '',
+      readingTimeMin: 1,
+      contentHash: 'hash-ssrf-test',
+      simhash: '0000000000000001',
+      clusterId: 'cluster-ssrf-test',
+      qualityScore: 0.5,
+      computedScore: 0.5,
+      status: 'ready',
+      duplicateSources: [],
+      read: false,
+      saved: false,
+      hidden: false,
+      rating: null,
+      note: '',
+      readAt: null,
+    });
+    const ssrfFullTextRes = await fetch(`${baseUrl}/api/items/ssrf-item-test/fetch-fulltext`, {
+      method: 'POST',
+    });
+    assert.equal(ssrfFullTextRes.status, 400);
+
+    // 12. Bilingual Daily Digest + Profile Quotas + Markdown Download Endpoint
+    const biDigestRes = await fetch(`${baseUrl}/api/digests/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enrichFirst: false, bilingual: true }),
+    });
+    assert.equal(biDigestRes.status, 200);
+    const { digest: biDigest } = (await biDigestRes.json()) as {
+      digest: {
+        id: string;
+        languageMode?: string;
+        headlineEn?: string;
+        overviewEn?: string;
+        editorNoteEn?: string;
+        actionItemsEn?: string[];
+        appliedQuotas?: Record<string, number>;
+      };
+    };
+    assert.equal(biDigest.languageMode, 'bilingual');
+    assert.ok(biDigest.headlineEn && biDigest.headlineEn.length > 0);
+    assert.ok(biDigest.overviewEn && biDigest.overviewEn.length > 0);
+    assert.ok(biDigest.appliedQuotas && Object.keys(biDigest.appliedQuotas).length > 0);
+
+    const mdExportRes = await fetch(`${baseUrl}/api/digests/${biDigest.id}/markdown?lang=bilingual`);
+    assert.equal(mdExportRes.status, 200);
+    const mdText = await mdExportRes.text();
+    assert.ok(mdText.includes(biDigest.headlineEn!));
+    assert.ok(mdText.includes('## 今日必读'));
+
+    // 13. Standard MCP Server (JSON-RPC 2.0) + Bearer Token Protection
+    const mcpInitRes = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(mcpInitRes.status, 200);
+    const mcpInitJson = (await mcpInitRes.json()) as {
+      result: { serverInfo: { name: string }; protocolVersion: string };
+    };
+    assert.equal(mcpInitJson.result.serverInfo.name, 'beacondesk-mcp');
+
+    const mcpToolsRes = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    const mcpToolsJson = (await mcpToolsRes.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    assert.equal(mcpToolsJson.result.tools.length, 6);
+
+    const mcpCallRes = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'get_latest_digest', arguments: { format: 'markdown', lang: 'bilingual' } },
+      }),
+    });
+    const mcpCallJson = (await mcpCallRes.json()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    assert.ok(mcpCallJson.result.content[0].text.includes(biDigest.headlineEn!));
+
+    const mcpResRead = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'resources/read',
+        params: { uri: 'beacondesk://digest/latest' },
+      }),
+    });
+    assert.equal(mcpResRead.status, 200);
+    const mcpResReadJson = (await mcpResRead.json()) as {
+      result: { contents: Array<{ text: string }> };
+    };
+    assert.ok(mcpResReadJson.result.contents[0].text.length > 50);
+
+    // Rotate MCP Token -> reject unauthorized -> accept valid Bearer token -> clear token
+    const rotateRes = await fetch(`${baseUrl}/api/mcp/config`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotateToken: true }),
+    });
+    assert.equal(rotateRes.status, 200);
+    const rotateJson = (await rotateRes.json()) as {
+      mcpConfig: { hasToken: boolean };
+      plainToken?: string;
+    };
+    assert.equal(rotateJson.mcpConfig.hasToken, true);
+    assert.ok(rotateJson.plainToken && rotateJson.plainToken.startsWith('bd_mcp_'));
+
+    const unauthMcpRes = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' }),
+    });
+    assert.equal(unauthMcpRes.status, 401);
+
+    const authMcpRes = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${rotateJson.plainToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'ping' }),
+    });
+    assert.equal(authMcpRes.status, 200);
+
+    await fetch(`${baseUrl}/api/mcp/config`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clearToken: true }),
+    });
   } finally {
     await srv.close();
     closeDb();

@@ -3,18 +3,21 @@ import { Check, Edit3, Loader2, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type {
   AutoOrganizeResult,
   CategoryStats,
+  EditorialProfile,
   IntelItem,
   IntelSource,
   InterestProfile,
 } from '../core/types';
 import { apiRequest } from '../utils/api';
 import { ItemCard } from './ItemCard';
+import { ProfilesManager } from './ProfilesManager';
 
 interface CategoriesViewProps {
   sources: IntelSource[];
   categories: string[];
   categoryStats: Record<string, CategoryStats>;
   profile: InterestProfile;
+  profiles?: EditorialProfile[];
   onRefresh: () => Promise<void>;
   onUpdateTrackedTopics: (topics: string[]) => Promise<void>;
   onOpenItem: (item: IntelItem) => void;
@@ -30,6 +33,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   categories,
   categoryStats,
   profile,
+  profiles = [],
   onRefresh,
   onUpdateTrackedTopics,
   onOpenItem,
@@ -37,6 +41,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   onToggleSave,
   onHide,
 }) => {
+  const [activeSubTab, setActiveSubTab] = useState<'categories' | 'profiles'>('categories');
   const [selectedCategory, setSelectedCategory] = useState<string>(categories[0] || 'AI/大模型');
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
   const [newTopic, setNewTopic] = useState('');
@@ -253,8 +258,53 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* AI Automated Categorization & Topic Discovery Banner */}
-      <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-5 space-y-3">
+      {/* Segmented Sub-navigation: Categories vs Editorial Profiles */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-neutral-200 dark:border-neutral-800">
+        <div
+          role="tablist"
+          aria-label="分类与处理模板切换"
+          className="inline-flex items-center gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-900"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'categories'}
+            onClick={() => setActiveSubTab('categories')}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              activeSubTab === 'categories'
+                ? 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 shadow-sm'
+                : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+            }`}
+          >
+            分类与追踪主题（{categories.length}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'profiles'}
+            onClick={() => setActiveSubTab('profiles')}
+            className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              activeSubTab === 'profiles'
+                ? 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 shadow-sm'
+                : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+            }`}
+          >
+            AI 处理模板 Profiles（{profiles.length}）
+          </button>
+        </div>
+        <span className="text-xs text-neutral-500 dark:text-neutral-400">
+          {activeSubTab === 'profiles'
+            ? '按场景自定义 0–10 评分标尺、筛选阈值与简报配额'
+            : '管理情报类别与长期追踪关键词'}
+        </span>
+      </div>
+
+      {activeSubTab === 'profiles' ? (
+        <ProfilesManager profiles={profiles} categories={categories} onRefresh={onRefresh} />
+      ) : (
+        <>
+          {/* AI Automated Categorization & Topic Discovery Banner */}
+          <section className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181B1F] p-5 space-y-3">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
@@ -614,6 +664,8 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 };

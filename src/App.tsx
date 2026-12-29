@@ -24,11 +24,13 @@ import type {
   DailyDigest,
   DateBucketFilter,
   DateBucketSummary,
+  EditorialProfile,
   IntelItem,
   IntelSource,
   InterestProfile,
   JobRecord,
   LlmConfigPublic,
+  McpConfigPublic,
   NotificationConfig,
   ProxyConfigPublic,
   RankingWeights,
@@ -81,6 +83,8 @@ export default function App() {
   const [inboxTab, setInboxTab] = useState<InboxTab>('inbox');
   const [sortMode, setSortMode] = useState<'score' | 'latest'>('score');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('all');
+  const [hideFiltered, setHideFiltered] = useState<boolean>(false);
   const [dateFilter, setDateFilter] = useState<DateBucketFilter>('all');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [readerItem, setReaderItem] = useState<IntelItem | null>(null);
@@ -103,6 +107,8 @@ export default function App() {
   const [llmConfig, setLlmConfig] = useState<LlmConfigPublic | null>(null);
   const [notificationConfig, setNotificationConfig] = useState<NotificationConfig | null>(null);
   const [proxyConfig, setProxyConfig] = useState<ProxyConfigPublic | null>(null);
+  const [mcpConfig, setMcpConfig] = useState<McpConfigPublic | null>(null);
+  const [editorialProfiles, setEditorialProfiles] = useState<EditorialProfile[]>([]);
   const [credentialsStatus, setCredentialsStatus] = useState<ConnectorCredentialsStatus | null>(null);
   const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
   const [managedCategories, setManagedCategories] = useState<string[]>(DEFAULT_CATEGORIES);
@@ -156,6 +162,8 @@ export default function App() {
           view: inboxTab,
           sort: sortMode,
           category: selectedCategory,
+          profileId: selectedProfileId,
+          hideFiltered: hideFiltered ? '1' : '0',
           date: dateFilter,
           tzOffset: String(new Date().getTimezoneOffset()),
           limit: String(PAGE_SIZE),
@@ -198,7 +206,7 @@ export default function App() {
         }
       }
     },
-    [inboxTab, sortMode, selectedCategory, dateFilter]
+    [inboxTab, sortMode, selectedCategory, selectedProfileId, hideFiltered, dateFilter]
   );
 
   const loadWorkspaceMeta = useCallback(async () => {
@@ -218,6 +226,8 @@ export default function App() {
           proxyConfig: ProxyConfigPublic;
           credentialsStatus: ConnectorCredentialsStatus;
           scheduler: SchedulerStatus;
+          profiles?: EditorialProfile[];
+          mcpConfig?: McpConfigPublic;
         }>('/api/settings'),
       ]);
       setSources(srcRes.sources);
@@ -236,6 +246,12 @@ export default function App() {
       setProxyConfig(setRes.proxyConfig);
       setCredentialsStatus(setRes.credentialsStatus);
       setSchedulerStatus(setRes.scheduler);
+      if (Array.isArray(setRes.profiles)) {
+        setEditorialProfiles(setRes.profiles);
+      }
+      if (setRes.mcpConfig) {
+        setMcpConfig(setRes.mcpConfig);
+      }
     } catch {
       // Handled per-view if auth or server unavailable
     }
@@ -826,6 +842,11 @@ export default function App() {
               selectedCategory={selectedCategory}
               onCategoryChange={setSelectedCategory}
               categories={categoriesList}
+              profiles={editorialProfiles}
+              selectedProfileId={selectedProfileId}
+              onProfileChange={setSelectedProfileId}
+              hideFiltered={hideFiltered}
+              onHideFilteredChange={setHideFiltered}
               selectedItemId={selectedItemId}
               onOpenItem={(it) => {
                 setSelectedItemId(it.id);
@@ -845,6 +866,7 @@ export default function App() {
               categories={categoriesList}
               categoryStats={categoryStats}
               profile={interestProfile}
+              profiles={editorialProfiles}
               onRefresh={refreshAll}
               onUpdateTrackedTopics={async (trackedTopics) => {
                 const res = await apiRequest<{ interestProfile: InterestProfile }>('/api/settings', {
@@ -926,6 +948,7 @@ export default function App() {
                 llmConfig={llmConfig}
                 notificationConfig={notificationConfig}
                 proxyConfig={proxyConfig}
+                mcpConfig={mcpConfig}
                 theme={theme}
                 onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
                 onRefreshAll={refreshAll}

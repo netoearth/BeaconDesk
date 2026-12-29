@@ -1,7 +1,7 @@
 import dns from 'node:dns/promises';
 import tls from 'node:tls';
 import { XMLParser } from 'fast-xml-parser';
-import type { ContentType, IntelSource } from '../core/types';
+import type { CommunityComment, ContentType, IntelSource } from '../core/types';
 import {
   isBlockedIpOrHost,
   stripHtmlToCleanText,
@@ -19,6 +19,7 @@ export interface RawFetchedEntry {
   rawContent: string;
   cleanContent: string;
   contentType: ContentType;
+  communityComments?: CommunityComment[];
 }
 
 export interface ConnectorFetchResult {
@@ -308,6 +309,196 @@ function extractEntriesFromHtmlFallback(html: string, baseUrl: string): RawFetch
   return entries;
 }
 
+/**
+ * Extracts readable article body text from raw HTML while stripping scripts, navs,
+ * headers, footers, forms, and sidebars. Prioritizes <article> or <main> regions.
+ */
+export function extractArticleTextFromHtml(html: string): string {
+  if (!html) return '';
+  let cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|iframe|nav|header|footer|aside|form|button)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+
+  const articleMatch = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(cleaned);
+  const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(cleaned);
+  const region = articleMatch?.[1] || mainMatch?.[1] || cleaned;
+
+  const paragraphs: string[] = [];
+  const blockRegex = /<(p|h1|h2|h3|h4|li|blockquote|pre)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = blockRegex.exec(region)) !== null) {
+    const text = stripHtmlToCleanText(m[2]).trim();
+    if (text.length >= 24) {
+      paragraphs.push(text);
+    }
+  }
+
+  if (paragraphs.length >= 2) {
+    return paragraphs.join('\n\n').slice(0, 14_000);
+  }
+  return stripHtmlToCleanText(region).slice(0, 14_000);
+}
+
+export async function fetchArticleFullText(
+  rawUrl: string,
+  signal?: AbortSignal
+): Promise<{ text: string; length: number }> {
+  const res = await safeExternalFetch(rawUrl, {
+    timeoutMs: 12_000,
+    signal,
+    headers: {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`抓取原文失败：上游返回 HTTP ${res.status}`);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType && !/html|text|xml|json/i.test(contentType)) {
+    throw new Error(`目标地址不是可读文本内容 (${contentType})`);
+  }
+  const body = await res.text();
+  if (body.length > 4_000_000) {
+    throw new Error('页面体积超过 4MB 上限，已中止提取');
+  }
+  const extracted = extractArticleTextFromHtml(body);
+  if (extracted.length < 80) {
+    throw new Error('未能从目标网页提取到有效正文段落（可能依赖前端动态渲染或需要登录）');
+  }
+  return { text: extracted, length: extracted.length };
+}
+
+export function extractHnItemIdFromText(url: string, rawContent: string): string | null {
+  const combined = `${url || ''} ${rawContent || ''}`;
+  const match = /news\.ycombinator\.com\/item\?id=(\d{5,12})/i.exec(combined);
+  return match ? match[1] : null;
+}
+
+export async function fetchHnTopComments(
+  hnItemId: string,
+  signal?: AbortSignal,
+  limit = 3
+): Promise<CommunityComment[]> {
+  if (!/^\d{5,12}$/.test(hnItemId)) return [];
+  try {
+    const res = await safeExternalFetch(`https://hn.algolia.com/api/v1/items/${hnItemId}`, {
+      timeoutMs: 6_000,
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      children?: Array<{
+        author?: string | null;
+        text?: string | null;
+        points?: number | null;
+        created_at?: string | null;
+      }>;
+    };
+    const comments: CommunityComment[] = [];
+    for (const child of data.children ?? []) {
+      if (!child?.text || !child?.author) continue;
+      const clean = stripHtmlToCleanText(child.text).trim();
+      if (clean.length < 24) continue;
+      comments.push({
+        author: child.author,
+        text: clean.slice(0, 420),
+        score: typeof child.points === 'number' ? child.points : undefined,
+        createdAt: child.created_at || undefined,
+        platform: 'hn',
+      });
+      if (comments.length >= limit) break;
+    }
+    return comments;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchRedditTopComments(
+  permalink: string,
+  signal?: AbortSignal,
+  limit = 3
+): Promise<CommunityComment[]> {
+  if (!permalink.startsWith('/r/')) return [];
+  try {
+    const cleanPath = permalink.replace(/\/$/, '');
+    const res = await safeExternalFetch(`https://www.reddit.com${cleanPath}.json?limit=8&sort=top`, {
+      timeoutMs: 6_500,
+      signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'BeaconDesk/1.2 (Personal Intelligence Reader)',
+      },
+    });
+    if (!res.ok) return [];
+    const payload = (await res.json()) as Array<{
+      data?: {
+        children?: Array<{
+          kind?: string;
+          data?: { author?: string; body?: string; score?: number; created_utc?: number };
+        }>;
+      };
+    }>;
+    const commentChildren = payload?.[1]?.data?.children ?? [];
+    const comments: CommunityComment[] = [];
+    for (const c of commentChildren) {
+      if (c.kind !== 't1' || !c.data?.body) continue;
+      const author = c.data.author || 'redditor';
+      if (author === 'AutoModerator' || author === '[deleted]') continue;
+      const text = stripHtmlToCleanText(c.data.body).trim();
+      if (text.length < 20) continue;
+      comments.push({
+        author: `u/${author}`,
+        text: text.slice(0, 420),
+        score: typeof c.data.score === 'number' ? c.data.score : undefined,
+        createdAt: c.data.created_utc ? new Date(c.data.created_utc * 1000).toISOString() : undefined,
+        platform: 'reddit',
+      });
+      if (comments.length >= limit) break;
+    }
+    return comments;
+  } catch {
+    return [];
+  }
+}
+
+function parseGithubTrendingHtml(html: string, since: string): RawFetchedEntry[] {
+  const entries: RawFetchedEntry[] = [];
+  const blocks = html.split(/<article\s+class="Box-row"/i).slice(1, 21);
+  for (const blk of blocks) {
+    const repoMatch = /<h2[^>]*>[\s\S]*?<a[^>]*href="\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)"/i.exec(blk);
+    if (!repoMatch) continue;
+    const repo = repoMatch[1].trim();
+    const descMatch = /<p\s+class="col-9[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(blk);
+    const desc = descMatch ? stripHtmlToCleanText(descMatch[1]).trim() : '';
+    const langMatch = /itemprop="programmingLanguage"[^>]*>([\s\S]*?)<\/span>/i.exec(blk);
+    const lang = langMatch ? stripHtmlToCleanText(langMatch[1]).trim() : '';
+    const starsTodayMatch = /([0-9,]+)\s+stars\s+(today|this week|this month)/i.exec(blk);
+    const starsInfo = starsTodayMatch ? `${starsTodayMatch[1]} stars ${starsTodayMatch[2]}` : `Trending (${since})`;
+    const url = `https://github.com/${repo}`;
+    const body = [
+      desc || `GitHub Trending 热门开源仓库 ${repo}`,
+      lang ? `主要语言：${lang}` : '',
+      `热度指标：${starsInfo}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    entries.push({
+      externalId: `gh-trending-${repo}-${new Date().toISOString().slice(0, 10)}`,
+      url,
+      title: `[GitHub Trending] ${repo}${lang ? ` (${lang})` : ''}`,
+      author: repo.split('/')[0] || 'GitHub',
+      publishedAt: new Date().toISOString(),
+      rawContent: body,
+      cleanContent: body,
+      contentType: 'release',
+    });
+  }
+  return entries;
+}
+
 function parseJsonFeed(text: string, baseUrl: string): RawFetchedEntry[] {
   const json = JSON.parse(text) as { items?: Array<Record<string, unknown>> };
   return (json.items ?? []).slice(0, 20).map((it) => {
@@ -526,6 +717,30 @@ export function validateSourceConfig(
     }
     return { ok: true };
   }
+  if (type === 'github') {
+    const mode = String(config.mode || 'releases');
+    if (mode === 'releases') {
+      const repo = String(config.repo || '').trim();
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        return { ok: false, error: '请填写合法的 GitHub 仓库路径（格式：owner/repo，例如 openai/openai-node）' };
+      }
+    } else if (mode === 'user_events') {
+      const username = String(config.username || '').trim();
+      if (!/^[A-Za-z0-9-]{1,39}$/.test(username)) {
+        return { ok: false, error: '请填写合法的 GitHub 用户名（例如 torvalds）' };
+      }
+    } else if (mode !== 'trending') {
+      return { ok: false, error: 'GitHub 模式仅支持 releases、trending 或 user_events' };
+    }
+    return { ok: true };
+  }
+  if (type === 'reddit') {
+    const sub = String(config.subreddit || '').replace(/^\/?r\//i, '').trim();
+    if (!/^[A-Za-z0-9_]{2,40}$/.test(sub)) {
+      return { ok: false, error: '请填写合法的 Reddit Subreddit 名称（例如 LocalLLaMA 或 MachineLearning）' };
+    }
+    return { ok: true };
+  }
   return { ok: true };
 }
 
@@ -602,6 +817,22 @@ export async function fetchFromConnector(
     }
 
     const entries = parseRssOrAtomXml(trimmed, url, 'article');
+    // Optional Hacker News top-comment enrichment when feed references HN discussion threads
+    const isHnFeed = /hnrss\.org|news\.ycombinator\.com|hacker-news/i.test(url) || Boolean(source.config.includeComments);
+    if (isHnFeed && entries.length > 0) {
+      let enrichedComments = 0;
+      for (const entry of entries) {
+        if (enrichedComments >= 3 || signal?.aborted) break;
+        const hnId = extractHnItemIdFromText(entry.url, entry.rawContent);
+        if (hnId) {
+          const comments = await fetchHnTopComments(hnId, signal, 3);
+          if (comments.length > 0) {
+            entry.communityComments = comments;
+            enrichedComments++;
+          }
+        }
+      }
+    }
     return {
       entries,
       nextCursor: res.headers.get('etag') || source.cursor,
@@ -793,6 +1024,225 @@ export async function fetchFromConnector(
       folder: folders[0] || 'INBOX',
     });
     return { entries, nextCursor: new Date().toISOString() };
+  }
+
+  if (source.type === 'github') {
+    const mode = String(source.config.mode || 'releases');
+    const authHeaders: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+    };
+    if (secrets.githubToken) {
+      authHeaders.Authorization = `Bearer ${secrets.githubToken}`;
+    }
+
+    if (mode === 'releases') {
+      const repo = String(source.config.repo || '').trim();
+      if (secrets.githubToken) {
+        const apiRes = await safeExternalFetch(`https://api.github.com/repos/${repo}/releases?per_page=15`, {
+          etag: source.cursor,
+          headers: authHeaders,
+          signal,
+        });
+        if (apiRes.status === 304) return { entries: [], nextCursor: source.cursor, notModified: true };
+        if (apiRes.ok) {
+          const rels = (await apiRes.json()) as Array<{
+            id: number;
+            tag_name?: string;
+            name?: string;
+            html_url?: string;
+            body?: string;
+            published_at?: string;
+            author?: { login?: string };
+          }>;
+          const entries: RawFetchedEntry[] = rels.map((r) => {
+            const body = stripHtmlToCleanText(r.body || '').slice(0, 6000);
+            const title = `${repo} ${r.tag_name || ''}${r.name && r.name !== r.tag_name ? ` — ${r.name}` : ''}`.trim();
+            return {
+              externalId: `gh-rel-${repo}-${r.id}`,
+              url: r.html_url || `https://github.com/${repo}/releases`,
+              title,
+              author: r.author?.login || repo.split('/')[0] || 'GitHub',
+              publishedAt: safeIsoDate(r.published_at),
+              rawContent: (r.body || '').slice(0, 8000),
+              cleanContent: body || title,
+              contentType: 'release',
+            };
+          });
+          return { entries, nextCursor: apiRes.headers.get('etag') || source.cursor };
+        }
+      }
+
+      // Public Atom fallback (no API token required, zero rate-limit friction)
+      const atomUrl = `https://github.com/${repo}/releases.atom`;
+      const res = await safeExternalFetch(atomUrl, { etag: source.cursor, signal });
+      if (res.status === 304) return { entries: [], nextCursor: source.cursor, notModified: true };
+      if (!res.ok) throw new Error(`GitHub Releases Atom 返回 HTTP ${res.status}（请确认仓库 ${repo} 公开可见）`);
+      const xml = await res.text();
+      const entries = parseRssOrAtomXml(xml, atomUrl, 'release').map((e) => ({
+        ...e,
+        title: e.title.startsWith(repo) ? e.title : `${repo} ${e.title}`,
+      }));
+      return { entries, nextCursor: res.headers.get('etag') || source.cursor };
+    }
+
+    if (mode === 'trending') {
+      const lang = String(source.config.language || '').trim().toLowerCase();
+      const sinceRaw = String(source.config.since || 'daily');
+      const since = sinceRaw === 'weekly' || sinceRaw === 'monthly' ? sinceRaw : 'daily';
+      const langPath = lang ? `/${encodeURIComponent(lang)}` : '';
+      const trendingUrl = `https://github.com/trending${langPath}?since=${since}`;
+      const res = await safeExternalFetch(trendingUrl, {
+        signal,
+        headers: { Accept: 'text/html' },
+      });
+      if (!res.ok) throw new Error(`GitHub Trending 返回 HTTP ${res.status}`);
+      const html = await res.text();
+      const entries = parseGithubTrendingHtml(html, since);
+      return {
+        entries,
+        nextCursor: new Date().toISOString(),
+        note: `已抓取 GitHub Trending (${lang || 'All'} / ${since}) 共 ${entries.length} 个热门项目`,
+      };
+    }
+
+    if (mode === 'user_events') {
+      const username = String(source.config.username || '').trim();
+      const res = await safeExternalFetch(
+        `https://api.github.com/users/${encodeURIComponent(username)}/events/public?per_page=20`,
+        { etag: source.cursor, headers: authHeaders, signal }
+      );
+      if (res.status === 304) return { entries: [], nextCursor: source.cursor, notModified: true };
+      if (!res.ok) throw new Error(`GitHub Events API 返回 HTTP ${res.status}`);
+      const events = (await res.json()) as Array<{
+        id: string;
+        type: string;
+        repo?: { name?: string };
+        created_at?: string;
+        payload?: {
+          release?: { tag_name?: string; name?: string; html_url?: string; body?: string };
+          action?: string;
+          ref_type?: string;
+          ref?: string;
+          description?: string;
+        };
+      }>;
+      const interesting = events.filter((ev) =>
+        ['ReleaseEvent', 'WatchEvent', 'CreateEvent', 'ForkEvent', 'PublicEvent'].includes(ev.type)
+      );
+      const entries: RawFetchedEntry[] = interesting.slice(0, 15).map((ev) => {
+        const repoName = ev.repo?.name || 'repository';
+        const url = ev.payload?.release?.html_url || `https://github.com/${repoName}`;
+        const label =
+          ev.type === 'ReleaseEvent'
+            ? `发布版本 ${ev.payload?.release?.tag_name || ''}`
+            : ev.type === 'WatchEvent'
+              ? `Star 关注了 ${repoName}`
+              : ev.type === 'ForkEvent'
+                ? `Fork 了 ${repoName}`
+                : `更新/创建了 ${repoName}`;
+        const body = stripHtmlToCleanText(
+          ev.payload?.release?.body || ev.payload?.description || `@${username} ${label}`
+        ).slice(0, 4000);
+        return {
+          externalId: `gh-ev-${ev.id}`,
+          url,
+          title: `[GitHub @${username}] ${label}`,
+          author: `@${username}`,
+          publishedAt: safeIsoDate(ev.created_at),
+          rawContent: body,
+          cleanContent: body || `${username} ${label}`,
+          contentType: 'release',
+        };
+      });
+      return { entries, nextCursor: res.headers.get('etag') || source.cursor };
+    }
+  }
+
+  if (source.type === 'reddit') {
+    const sub = String(source.config.subreddit || '').replace(/^\/?r\//i, '').trim();
+    const sortRaw = String(source.config.sort || 'hot').toLowerCase();
+    const sort = sortRaw === 'top' || sortRaw === 'new' || sortRaw === 'rising' ? sortRaw : 'hot';
+    const includeComments = source.config.includeComments !== false;
+    const jsonUrl = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${sort}.json?limit=15&t=day`;
+
+    const res = await safeExternalFetch(jsonUrl, {
+      etag: source.cursor,
+      signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'BeaconDesk/1.2 (Personal Intelligence Reader)',
+      },
+    });
+    if (res.status === 304) return { entries: [], nextCursor: source.cursor, notModified: true };
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        data?: {
+          children?: Array<{
+            data?: {
+              id?: string;
+              title?: string;
+              author?: string;
+              selftext?: string;
+              url?: string;
+              permalink?: string;
+              score?: number;
+              num_comments?: number;
+              created_utc?: number;
+              stickied?: boolean;
+            };
+          }>;
+        };
+      };
+      const posts = (data.data?.children ?? []).map((c) => c.data).filter((p): p is NonNullable<typeof p> => Boolean(p && !p.stickied));
+      const entries: RawFetchedEntry[] = [];
+      let fetchedCommentPosts = 0;
+
+      for (const p of posts.slice(0, 15)) {
+        const permalink = p.permalink || '';
+        const targetUrl =
+          p.url && /^https?:\/\//i.test(p.url)
+            ? p.url
+            : permalink
+              ? `https://www.reddit.com${permalink}`
+              : `https://www.reddit.com/r/${sub}`;
+        const metaLine = `r/${sub} · ${p.score ?? 0} upvotes · ${p.num_comments ?? 0} comments`;
+        const cleanBody = [metaLine, stripHtmlToCleanText(p.selftext || '')].filter(Boolean).join('\n\n').slice(0, 6000);
+        let communityComments: CommunityComment[] | undefined;
+        if (includeComments && permalink && (p.num_comments ?? 0) > 0 && fetchedCommentPosts < 5 && !signal?.aborted) {
+          const comments = await fetchRedditTopComments(permalink, signal, 3);
+          if (comments.length > 0) {
+            communityComments = comments;
+            fetchedCommentPosts++;
+          }
+        }
+        entries.push({
+          externalId: `reddit-${p.id || targetUrl}`,
+          url: targetUrl,
+          title: stripHtmlToCleanText(p.title || `r/${sub} 讨论帖`),
+          author: p.author ? `u/${p.author}` : `r/${sub}`,
+          publishedAt: p.created_utc ? new Date(p.created_utc * 1000).toISOString() : new Date().toISOString(),
+          rawContent: (p.selftext || metaLine).slice(0, 8000),
+          cleanContent: cleanBody || p.title || '',
+          contentType: 'discussion',
+          communityComments,
+        });
+      }
+      return {
+        entries,
+        nextCursor: res.headers.get('etag') || source.cursor,
+        note: fetchedCommentPosts > 0 ? `已同步 r/${sub} 并附带 ${fetchedCommentPosts} 篇高赞社区讨论` : undefined,
+      };
+    }
+
+    // Atom RSS fallback if Reddit blocks JSON endpoint
+    const rssUrl = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${sort}/.rss`;
+    const rssRes = await safeExternalFetch(rssUrl, { etag: source.cursor, signal });
+    if (rssRes.status === 304) return { entries: [], nextCursor: source.cursor, notModified: true };
+    if (!rssRes.ok) throw new Error(`Reddit r/${sub} 返回 HTTP ${res.status} / RSS ${rssRes.status}`);
+    const xml = await rssRes.text();
+    const entries = parseRssOrAtomXml(xml, rssUrl, 'discussion');
+    return { entries, nextCursor: rssRes.headers.get('etag') || source.cursor };
   }
 
   throw new Error(`不支持的连接器类型：${source.type}`);

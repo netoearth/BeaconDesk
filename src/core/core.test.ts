@@ -31,7 +31,14 @@ import {
   parseOpmlFeedsDetailed,
   validateLlmBaseUrl,
 } from './llmConfig';
-import type { IntelItem, InterestProfile } from './types';
+import {
+  DEFAULT_EDITORIAL_PROFILES,
+  applyDigestQuotas,
+  formatDigestToMarkdown,
+  matchItemToProfile,
+  sanitizeEditorialProfile,
+} from './profiles';
+import type { DailyDigest, IntelItem, InterestProfile } from './types';
 
 test('canonicalizeUrl removes tracking query params and enforces http/https', () => {
   assert.equal(
@@ -424,3 +431,151 @@ test('scoreIntelItem boosts items with high aiScore and penalizes low aiScore', 
   const lowAi = scoreIntelItem({ ...baseItem, aiScore: 0.15, aiEnriched: true }, profile, DEFAULT_RANKING_WEIGHTS, { nowMs });
   assert.ok(highAi > lowAi + 0.08, `Expected highAi (${highAi}) to exceed lowAi (${lowAi}) substantially`);
 });
+
+test('Editorial Profiles routing, sanitization, digest quotas, and bilingual Markdown export work deterministically', () => {
+  assert.equal(DEFAULT_EDITORIAL_PROFILES.length, 4);
+
+  const financeProfile = matchItemToProfile(
+    {
+      title: 'Federal Reserve Q3 Earnings & Rate Guidance Impact on Equities',
+      primaryCategory: '财经/投资',
+      topics: ['宏观', '利率'],
+      sourceType: 'rss',
+    },
+    DEFAULT_EDITORIAL_PROFILES
+  );
+  assert.equal(financeProfile.id, 'finance-news');
+
+  const githubProfile = matchItemToProfile(
+    {
+      title: 'v2.4.0 Release: Faster Rust Compiler Diagnostics',
+      primaryCategory: 'IT/编程',
+      topics: ['Rust', '架构'],
+      sourceType: 'github',
+    },
+    DEFAULT_EDITORIAL_PROFILES
+  );
+  assert.equal(githubProfile.id, 'tech-blog');
+
+  const sanitized = sanitizeEditorialProfile({
+    id: 'My Custom Profile!!',
+    name: '自定义硬件模板',
+    minScoreThreshold: 14,
+    digestQuota: 99,
+    matchCategories: ['硬件/机器人', '硬件/机器人'],
+    matchKeywords: ['RISC-V', ''],
+  });
+  assert.equal(sanitized.id, 'my-custom-profile');
+  assert.equal(sanitized.minScoreThreshold, 10);
+  assert.equal(sanitized.digestQuota, 30);
+  assert.deepEqual(sanitized.matchCategories, ['硬件/机器人']);
+
+  // Digest quota enforcement per profile & per category
+  const candidates = Array.from({ length: 12 }, (_, i) => ({
+    id: `q-${i}`,
+    sourceId: `s-${i % 3}`,
+    sourceName: `Src ${i % 3}`,
+    sourceType: 'rss' as const,
+    externalId: `ext-${i}`,
+    url: `https://example.com/${i}`,
+    canonicalUrl: `https://example.com/${i}`,
+    title: `Item ${i}`,
+    author: 'A',
+    publishedAt: '2026-12-20T08:00:00Z',
+    fetchedAt: '2026-12-20T08:00:00Z',
+    language: 'zh',
+    contentType: 'article' as const,
+    rawContent: '',
+    cleanContent: '',
+    summary: `Summary ${i}`,
+    keyPoints: [],
+    categories: [],
+    primaryCategory: i < 8 ? 'AI/大模型' : '财经/投资',
+    profileId: i < 8 ? 'tech-news' : 'finance-news',
+    topics: [],
+    entities: [],
+    whyRecommended: '',
+    readingTimeMin: 3,
+    contentHash: '',
+    simhash: '',
+    clusterId: `c-${i}`,
+    qualityScore: 0.85,
+    computedScore: 0.95 - i * 0.02,
+    stage1Score: 8.5,
+    stage1Passed: true,
+    status: 'ready' as const,
+    duplicateSources: [],
+    read: false,
+    saved: false,
+    hidden: false,
+    rating: null,
+    note: '',
+    readAt: null,
+  })) satisfies IntelItem[];
+
+  const quotaRes = applyDigestQuotas(candidates, DEFAULT_EDITORIAL_PROFILES, {
+    maxTotal: 7,
+    maxPerCategory: 4,
+  });
+  assert.equal(quotaRes.selected.length, 7);
+  const aiSelected = quotaRes.selected.filter((x) => x.primaryCategory === 'AI/大模型');
+  assert.equal(aiSelected.length, 4);
+  assert.equal(quotaRes.appliedQuotas['tech-news'], 4);
+  assert.equal(quotaRes.appliedQuotas['finance-news'], 3);
+
+  const sampleDigest: DailyDigest = {
+    id: 'dig-1',
+    periodStart: '2026-12-19T00:00:00Z',
+    periodEnd: '2026-12-20T00:00:00Z',
+    generatedAt: '2026-12-20T08:00:00Z',
+    headline: '今日技术与AI简报',
+    headlineEn: 'Daily Tech & AI Brief',
+    overview: '聚焦开源模型推理优化与工具链演进。',
+    overviewEn: 'Focused on open-weight inference optimization and agent tooling.',
+    languageMode: 'bilingual',
+    keyTrends: [
+      {
+        theme: '本地推理提速',
+        themeEn: 'Local Inference Speedups',
+        summary: '量化与 KV 缓存压缩持续降低端侧门槛。',
+        summaryEn: 'Quantization and KV-cache compression lower edge deployment barriers.',
+        itemIds: ['q-0'],
+      },
+    ],
+    actionItems: ['评估本地量化模型部署'],
+    actionItemsEn: ['Evaluate local quantized model deployment'],
+    editorNote: '高信噪比工程进展显著。',
+    editorNoteEn: 'High-signal engineering milestones dominate today.',
+    mustRead: [
+      {
+        itemId: 'q-0',
+        title: 'Item 0',
+        url: 'https://example.com/0',
+        sourceName: 'Src 0',
+        sourceType: 'rss',
+        primaryCategory: 'AI/大模型',
+        summary: 'Summary 0',
+        keyPoints: ['KP1'],
+        whyRecommended: 'High signal',
+        score: 0.95,
+        readingTimeMin: 3,
+      },
+    ],
+    quickBrowse: { 'AI/大模型': [] },
+    readLater: [],
+    categorySpotlight: {},
+    totalProcessed: 12,
+    totalDeduped: 2,
+  };
+
+  const mdZh = formatDigestToMarkdown(sampleDigest, { lang: 'zh' });
+  assert.ok(mdZh.includes('# 今日技术与AI简报'));
+  assert.ok(!mdZh.includes('Daily Tech & AI Brief'));
+
+  const mdBi = formatDigestToMarkdown(sampleDigest, { lang: 'bilingual' });
+  assert.ok(mdBi.includes('# 今日技术与AI简报'));
+  assert.ok(mdBi.includes('Daily Tech & AI Brief'));
+  assert.ok(mdBi.includes('Local Inference Speedups'));
+  assert.ok(mdBi.includes('Evaluate local quantized model deployment'));
+});
+

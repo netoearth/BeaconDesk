@@ -63,8 +63,32 @@ const ItemCardComponent: React.FC<ItemCardProps> = ({
               </span>
             </>
           )}
+          {item.fulltextFetched && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-neutral-600 dark:text-neutral-300">已抓全文</span>
+            </>
+          )}
+          {item.communityComments && item.communityComments.length > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">社区讨论 {item.communityComments.length}</span>
+            </>
+          )}
         </div>
         <div className="flex items-center gap-2 font-mono text-xs tabular-nums shrink-0">
+          {typeof item.stage1Score === 'number' && (
+            <span
+              className={
+                item.stage1Passed === false
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-neutral-500 dark:text-neutral-400'
+              }
+              title={item.stage1Reason || '两阶段漏斗初筛评分 (0-10)'}
+            >
+              初筛 {item.stage1Score.toFixed(1)}/10
+            </span>
+          )}
           {typeof item.aiScore === 'number' && (
             <span
               className="text-neutral-500 dark:text-neutral-400"

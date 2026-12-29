@@ -23,6 +23,8 @@ export function formatSourceTypeLabel(type: SourceType): string {
     feedly: 'Feedly',
     x: 'X',
     telegram: 'Telegram',
+    github: 'GitHub',
+    reddit: 'Reddit',
   };
   return labels[type] || type;
 }

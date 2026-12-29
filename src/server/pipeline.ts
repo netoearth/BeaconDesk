@@ -1,19 +1,37 @@
 import crypto from 'node:crypto';
 import { findDuplicateMatch, mergeDuplicateSourceRef } from '../core/dedup';
+import { applyDigestQuotas, matchItemToProfile } from '../core/profiles';
 import { rerankWithDiversity, scoreIntelItem } from '../core/ranking';
-import type { DailyDigest, DigestItemRef, IntelItem, IntelSource, JobRecord } from '../core/types';
+import { searchIntelItems } from '../core/search';
+import type {
+  DailyDigest,
+  DigestItemRef,
+  HistoryContextRef,
+  IntelItem,
+  IntelSource,
+  ItemHistoryContext,
+  JobRecord,
+  TwoStageFunnelResult,
+} from '../core/types';
 import {
   detectLanguage,
   estimateReadingTimeMinutes,
   validateExternalFetchUrl,
 } from '../core/urlAndSanitize';
-import { enrichItemContent, generateEmbedding, synthesizeDigestSummary } from './ai';
-import { fetchFromConnector, previewConnectorFetch } from './connectors';
+import { enrichItemContent, generateEmbedding, screenItemsStage1, synthesizeDigestSummary } from './ai';
+import {
+  extractHnItemIdFromText,
+  fetchArticleFullText,
+  fetchFromConnector,
+  fetchHnTopComments,
+  previewConnectorFetch,
+} from './connectors';
 import { formatNetworkError } from './proxy';
 import {
   batchUpdateItemScores,
   getAppSettings,
   getDb,
+  getEditorialProfiles,
   getInterestProfile,
   getItemById,
   getRankingWeights,
@@ -24,6 +42,7 @@ import {
   listDedupCandidates,
   listItemMetadata,
   listSources,
+  loadEmbeddingsMap,
   saveEmbedding,
   type DedupCandidateRow,
 } from './db';
@@ -82,6 +101,8 @@ export async function syncSingleSource(
     const result = await fetchFromConnector(source, { signal: options?.signal });
     const existingItems = options?.sharedItemsPool ?? listDedupCandidates(db);
     const profile = getInterestProfile(db);
+    const editorialProfiles = getEditorialProfiles(db);
+    const appSettings = getAppSettings(db);
     const weights = getRankingWeights(db);
     const readTopicSet = new Set(
       existingItems.filter((i) => i.read).flatMap((i) => i.topics.map((t) => t.toLowerCase()))
@@ -89,6 +110,7 @@ export async function syncSingleSource(
 
     let itemsNew = 0;
     let itemsDeduped = 0;
+    let autoFullTextCount = 0;
 
     // Sort newest first so latest intel is processed immediately
     const sortedEntries = [...result.entries].sort(
@@ -110,6 +132,27 @@ export async function syncSingleSource(
       }
 
       const fetchedAt = new Date().toISOString();
+      let cleanContent = entry.cleanContent;
+      let fulltextFetched = false;
+      if (
+        appSettings.autoFetchFullText &&
+        autoFullTextCount < 3 &&
+        cleanContent.length < 240 &&
+        entry.url &&
+        /^https?:\/\//i.test(entry.url)
+      ) {
+        try {
+          const ft = await fetchArticleFullText(entry.url, options?.signal);
+          if (ft.text.length > cleanContent.length) {
+            cleanContent = ft.text;
+            fulltextFetched = true;
+            autoFullTextCount++;
+          }
+        } catch {
+          // Non-fatal: keep RSS snippet
+        }
+      }
+
       const candidate = {
         sourceId: source.id,
         sourceName: source.name,
@@ -117,7 +160,7 @@ export async function syncSingleSource(
         externalId: entry.externalId,
         url: entry.url,
         title: entry.title,
-        cleanContent: entry.cleanContent,
+        cleanContent,
         fetchedAt,
       };
       const dup = findDuplicateMatch(candidate, existingItems);
@@ -138,12 +181,25 @@ export async function syncSingleSource(
         continue;
       }
 
+      const matchedProfile = matchItemToProfile(
+        {
+          primaryCategory: source.category,
+          sourceType: source.type,
+          title: entry.title,
+          summary: cleanContent.slice(0, 240),
+          topics: [],
+        },
+        editorialProfiles
+      );
+
       const enriched = await enrichItemContent(
         {
           title: entry.title,
-          cleanContent: entry.cleanContent,
+          cleanContent,
           sourceName: source.name,
           sourceCategory: source.category,
+          profile: matchedProfile,
+          communityComments: entry.communityComments,
         },
         profile,
         { signal: options?.signal }
@@ -183,10 +239,10 @@ export async function syncSingleSource(
         author: entry.author || source.name,
         publishedAt: entry.publishedAt,
         fetchedAt,
-        language: detectLanguage(`${entry.title} ${entry.cleanContent}`),
+        language: detectLanguage(`${entry.title} ${cleanContent}`),
         contentType: entry.contentType,
         rawContent: entry.rawContent,
-        cleanContent: entry.cleanContent,
+        cleanContent,
         summary: enriched.summary,
         keyPoints: enriched.keyPoints,
         categories: enriched.categories,
@@ -194,7 +250,7 @@ export async function syncSingleSource(
         topics: enriched.topics,
         entities: enriched.entities,
         whyRecommended: enriched.whyRecommended,
-        readingTimeMin: enriched.readingTimeMin || estimateReadingTimeMinutes(entry.cleanContent),
+        readingTimeMin: enriched.readingTimeMin || estimateReadingTimeMinutes(cleanContent),
         contentHash: dup.contentHash,
         simhash: dup.simhash,
         clusterId,
@@ -203,6 +259,10 @@ export async function syncSingleSource(
         aiScore: enriched.aiScore,
         aiScoreReason: enriched.aiScoreReason,
         aiEnriched: enriched.usedAi,
+        profileId: matchedProfile.id,
+        stage1Passed: true,
+        communityComments: entry.communityComments,
+        fulltextFetched,
         status: 'ready',
         duplicateSources: [],
         read: false,
@@ -386,12 +446,255 @@ export function recomputeAllItemScores(): void {
   batchUpdateItemScores(db, updates);
 }
 
-export async function generateDailyDigest(): Promise<DailyDigest> {
+export function findHistoricalContextForItem(
+  item: IntelItem,
+  limit = 3
+): HistoryContextRef[] {
+  const db = getDb();
+  const candidates = listItemMetadata(db, 300).filter(
+    (other) => !other.hidden && other.id !== item.id && other.clusterId !== item.clusterId
+  );
+  if (candidates.length === 0) return [];
+  const embMap = loadEmbeddingsMap(db);
+  const query = `${item.title} ${item.topics.slice(0, 4).join(' ')} ${item.primaryCategory}`.trim();
+  const matches = searchIntelItems(candidates, query, { mode: 'hybrid', embeddingsMap: embMap })
+    .filter((m) => m.combinedScore >= 0.22)
+    .slice(0, limit);
+
+  return matches.map((m) => ({
+    itemId: m.item.id,
+    title: m.item.title,
+    publishedAt: m.item.publishedAt,
+    sourceName: m.item.sourceName,
+    summary: m.item.summary,
+  }));
+}
+
+export async function enrichItemFullTextAndComments(itemId: string): Promise<IntelItem> {
+  const db = getDb();
+  const item = getItemById(db, itemId);
+  if (!item) {
+    throw new Error('找不到指定的情报条目');
+  }
+
+  const fetched = await fetchArticleFullText(item.url);
+  const readingTimeMin = estimateReadingTimeMinutes(fetched.text);
+
+  let comments = item.communityComments ?? [];
+  if (comments.length === 0) {
+    const hnId = extractHnItemIdFromText(item.url, item.rawContent);
+    if (hnId) {
+      comments = await fetchHnTopComments(hnId, undefined, 3);
+    }
+  }
+
+  db.prepare(
+    `UPDATE items SET clean_content = ?, reading_time_min = ?, fulltext_fetched = 1, community_comments = ? WHERE id = ?`
+  ).run(fetched.text, readingTimeMin, JSON.stringify(comments), item.id);
+
+  return getItemById(db, item.id) ?? { ...item, cleanContent: fetched.text, readingTimeMin, fulltextFetched: true, communityComments: comments };
+}
+
+export async function runTwoStageFunnel(options?: {
+  screenLimit?: number;
+  enrichLimit?: number;
+  concurrency?: number;
+  allowFallback?: boolean;
+  forceRescreen?: boolean;
+}): Promise<TwoStageFunnelResult> {
+  const db = getDb();
+  const startedAt = Date.now();
+  const profiles = getEditorialProfiles(db);
+  const profileMap = new Map(profiles.map((p) => [p.id, p]));
+  const interestProfile = getInterestProfile(db);
+
+  const screenCap = Math.min(120, Math.max(5, Math.round(options?.screenLimit ?? 40)));
+  const enrichCap = Math.min(40, Math.max(1, Math.round(options?.enrichLimit ?? 12)));
+
+  // Stage 1: Pick unread, non-hidden items (prioritize unscreened items first)
+  const allUnread = listItemMetadata(db)
+    .filter((i) => !i.hidden && !i.read)
+    .sort((a, b) => {
+      if (!options?.forceRescreen) {
+        const aScreened = typeof a.stage1Score === 'number' ? 1 : 0;
+        const bScreened = typeof b.stage1Score === 'number' ? 1 : 0;
+        if (aScreened !== bScreened) return aScreened - bScreened;
+      }
+      return Date.parse(b.publishedAt) - Date.parse(a.publishedAt);
+    })
+    .slice(0, screenCap);
+
+  const stage1 = await screenItemsStage1(allUnread, profiles, interestProfile, {
+    allowFallback: options?.allowFallback !== false,
+  });
+
+  const updStage1 = db.prepare(
+    `UPDATE items SET profile_id = ?, stage1_score = ?, stage1_reason = ?, stage1_passed = ?, ai_score = COALESCE(ai_score, ?) WHERE id = ?`
+  );
+  const profileBreakdown: Record<string, { screened: number; passed: number }> = {};
+  let passedCount = 0;
+  let filteredOutCount = 0;
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    for (const r of stage1.results) {
+      updStage1.run(
+        r.profileId,
+        r.score,
+        r.reason,
+        r.passed ? 1 : 0,
+        Math.round((r.score / 10) * 100) / 100,
+        r.itemId
+      );
+      if (!profileBreakdown[r.profileName]) {
+        profileBreakdown[r.profileName] = { screened: 0, passed: 0 };
+      }
+      profileBreakdown[r.profileName].screened++;
+      if (r.passed) {
+        passedCount++;
+        profileBreakdown[r.profileName].passed++;
+      } else {
+        filteredOutCount++;
+      }
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+
+  // Stage 2: Deep profile-guided enrichment + history context only on top passed items
+  const stage2Candidates = listItemMetadata(db)
+    .filter((i) => !i.hidden && !i.read && i.stage1Passed !== false && !i.aiEnriched)
+    .sort((a, b) => {
+      const aS1 = typeof a.stage1Score === 'number' ? a.stage1Score : a.computedScore * 10;
+      const bS1 = typeof b.stage1Score === 'number' ? b.stage1Score : b.computedScore * 10;
+      if (Math.abs(bS1 - aS1) > 0.05) return bS1 - aS1;
+      return Date.parse(b.publishedAt) - Date.parse(a.publishedAt);
+    })
+    .slice(0, enrichCap);
+
+  let enrichedCount = 0;
+  let failedCount = 0;
+  let lastError: string | null = null;
+  let cursor = 0;
+  const workers = Math.min(Math.max(1, Math.min(6, Math.round(options?.concurrency ?? 4))), Math.max(1, stage2Candidates.length));
+
+  const updStage2 = db.prepare(
+    `UPDATE items SET summary = ?, key_points = ?, categories = ?, primary_category = ?,
+     topics = ?, entities = ?, why_recommended = ?, reading_time_min = ?,
+     ai_score = ?, ai_score_reason = ?, ai_enriched = ?, profile_id = ?, history_context = ? WHERE id = ?`
+  );
+
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= stage2Candidates.length) break;
+      const meta = stage2Candidates[idx];
+      const fullItem = getItemById(db, meta.id) ?? meta;
+      const matchedProfile =
+        (fullItem.profileId && profileMap.get(fullItem.profileId)) ||
+        matchItemToProfile(fullItem, profiles);
+      const historicalItems = findHistoricalContextForItem(fullItem, 3);
+
+      try {
+        const enriched = await enrichItemContent(
+          {
+            title: fullItem.title,
+            cleanContent: fullItem.cleanContent || fullItem.rawContent || fullItem.summary || fullItem.title,
+            sourceName: fullItem.sourceName,
+            sourceCategory: fullItem.primaryCategory,
+            existingTopics: fullItem.topics,
+            profile: matchedProfile,
+            historicalItems,
+            communityComments: fullItem.communityComments,
+          },
+          interestProfile,
+          { strict: options?.allowFallback === false }
+        );
+
+        const historyContextObj: ItemHistoryContext | null =
+          enriched.historyContextSummary && historicalItems.length > 0
+            ? {
+                summary: enriched.historyContextSummary,
+                relatedItems: historicalItems,
+                updatedAt: new Date().toISOString(),
+              }
+            : null;
+
+        updStage2.run(
+          enriched.summary,
+          JSON.stringify(enriched.keyPoints),
+          JSON.stringify(enriched.categories),
+          enriched.primaryCategory,
+          JSON.stringify(enriched.topics),
+          JSON.stringify(enriched.entities),
+          enriched.whyRecommended,
+          enriched.readingTimeMin,
+          enriched.aiScore,
+          enriched.aiScoreReason,
+          1,
+          matchedProfile.id,
+          historyContextObj ? JSON.stringify(historyContextObj) : '',
+          fullItem.id
+        );
+
+        const emb = await generateEmbedding(
+          `${fullItem.title} ${enriched.summary} ${enriched.topics.join(' ')}`
+        );
+        saveEmbedding(db, fullItem.id, emb.vector, emb.model);
+        enrichedCount++;
+      } catch (err) {
+        failedCount++;
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workers }, () => runWorker()));
+
+  if (stage1.results.length > 0 || enrichedCount > 0) {
+    recomputeAllItemScores();
+  }
+
+  insertJob(db, {
+    id: `job-${crypto.randomUUID().slice(0, 8)}`,
+    type: 'enrich',
+    sourceId: null,
+    sourceName: '两阶段 AI 漏斗 (初筛→精炼)',
+    status: failedCount > 0 && enrichedCount === 0 ? 'failed' : 'success',
+    attempts: 1,
+    itemsFetched: stage1.results.length,
+    itemsNew: enrichedCount,
+    itemsDeduped: filteredOutCount,
+    durationMs: Date.now() - startedAt,
+    error: lastError,
+    createdAt: new Date().toISOString(),
+  });
+
+  return {
+    screened: stage1.results.length,
+    passed: passedCount,
+    filteredOut: filteredOutCount,
+    enriched: enrichedCount,
+    failed: failedCount,
+    usedAi: stage1.usedAi,
+    modelUsed: stage1.modelUsed,
+    profileBreakdown,
+    lastError,
+  };
+}
+
+export async function generateDailyDigest(options?: { bilingual?: boolean }): Promise<DailyDigest> {
   const db = getDb();
   const startedAt = Date.now();
   const settings = getAppSettings(db);
+  const profiles = getEditorialProfiles(db);
+  const bilingual = options?.bilingual ?? Boolean(settings.digestBilingual);
   const items = listItemMetadata(db).filter((i) => !i.hidden);
-  const reranked = rerankWithDiversity(items, settings.maxPerSourcePerDay, settings.maxPerCluster);
+  const passedItems = items.filter((i) => i.stage1Passed !== false);
+  const eligible = passedItems.length >= 5 ? passedItems : items;
+  const reranked = rerankWithDiversity(eligible, settings.maxPerSourcePerDay, settings.maxPerCluster);
 
   const toRef = (it: IntelItem): DigestItemRef => ({
     itemId: it.id,
@@ -400,6 +703,7 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
     sourceName: it.sourceName,
     sourceType: it.sourceType,
     primaryCategory: it.primaryCategory,
+    profileId: it.profileId,
     summary: it.summary,
     keyPoints: it.keyPoints,
     whyRecommended: it.whyRecommended,
@@ -408,10 +712,15 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
   });
 
   const unreadOrRecent = reranked.filter((i) => !i.read);
-  const pool = unreadOrRecent.length >= 5 ? unreadOrRecent : reranked;
+  const rawPool = unreadOrRecent.length >= 5 ? unreadOrRecent : reranked;
+  const quotaResult = applyDigestQuotas(rawPool, profiles, {
+    maxTotal: settings.digestMaxTotal ?? 24,
+    maxPerCategory: settings.digestMaxPerCategory ?? 5,
+  });
+  const pool = quotaResult.selected.length >= 5 ? quotaResult.selected : rawPool;
   const mustReadItems = pool.slice(0, 5);
   const profile = getInterestProfile(db);
-  const synth = await synthesizeDigestSummary(mustReadItems, pool.slice(0, 72), profile);
+  const synth = await synthesizeDigestSummary(mustReadItems, pool.slice(0, 60), profile, { bilingual });
 
   const mustRead = mustReadItems.map((it) => {
     const ref = toRef(it);
@@ -424,9 +733,9 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
   const quickBrowse: Record<string, DigestItemRef[]> = {};
   const categorySpotlight: Record<string, DigestItemRef> = {};
 
-  for (const it of reranked) {
+  for (const it of pool) {
     if (!quickBrowse[it.primaryCategory]) quickBrowse[it.primaryCategory] = [];
-    if (quickBrowse[it.primaryCategory].length < 4) {
+    if (quickBrowse[it.primaryCategory].length < Math.max(3, settings.digestMaxPerCategory ?? 5)) {
       quickBrowse[it.primaryCategory].push(toRef(it));
     }
     if (!categorySpotlight[it.primaryCategory]) {
@@ -444,13 +753,19 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
     periodEnd: now.toISOString(),
     generatedAt: now.toISOString(),
     headline: synth.headline,
+    headlineEn: synth.headlineEn,
     overview: synth.overview,
+    overviewEn: synth.overviewEn,
+    languageMode: synth.languageMode,
     usedAi: synth.usedAi,
     modelUsed: synth.modelUsed,
     keyTrends: synth.keyTrends,
     actionItems: synth.actionItems,
+    actionItemsEn: synth.actionItemsEn,
     editorNote: synth.editorNote,
+    editorNoteEn: synth.editorNoteEn,
     categoryHighlights: synth.categoryHighlights,
+    appliedQuotas: quotaResult.appliedQuotas,
     mustRead,
     quickBrowse,
     readLater: items.filter((i) => i.saved).slice(0, 10).map(toRef),
@@ -464,7 +779,7 @@ export async function generateDailyDigest(): Promise<DailyDigest> {
     id: `job-${crypto.randomUUID().slice(0, 8)}`,
     type: 'digest',
     sourceId: null,
-    sourceName: '每日简报生成器',
+    sourceName: bilingual ? '每日双语简报生成器' : '每日简报生成器',
     status: 'success',
     attempts: 1,
     itemsFetched: items.length,

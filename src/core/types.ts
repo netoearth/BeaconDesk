@@ -5,9 +5,11 @@ export type SourceType =
   | 'email'
   | 'feedly'
   | 'x'
-  | 'telegram';
+  | 'telegram'
+  | 'github'
+  | 'reddit';
 
-export type ContentType = 'article' | 'video' | 'tweet' | 'message' | 'email';
+export type ContentType = 'article' | 'video' | 'tweet' | 'message' | 'email' | 'release' | 'discussion';
 
 export type CategoryName =
   | 'IT/编程'
@@ -60,6 +62,7 @@ export interface ConnectorCredentialsStatus {
   hasXBearerToken: boolean;
   hasFeedlyToken: boolean;
   hasTelegramBotToken: boolean;
+  hasGithubToken?: boolean;
   emailUser: string;
   hasEmailPassword: boolean;
 }
@@ -77,6 +80,45 @@ export interface ProxyConfigPublic {
   applyToSources: boolean;
   applyToLlm: boolean;
   bypassHosts: string;
+}
+
+export interface EditorialProfile {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  matchCategories: string[];
+  matchKeywords: string[];
+  matchSourceTypes?: SourceType[];
+  minScoreThreshold: number; // 0 - 10 scale (Stage-1 screening cutoff)
+  digestQuota: number; // Max items from this profile in a daily digest
+  scoringRubric: string; // Criteria for 0-10 Stage-1 & Stage-2 evaluation
+  enrichmentGuidance: string; // Instructions for Stage-2 structured analysis
+  outputSections: string[]; // Highlighted angles e.g. ["问题背景", "核心方案", "可迁移实践"]
+  isBuiltIn?: boolean;
+}
+
+export interface CommunityComment {
+  author: string;
+  text: string;
+  score?: number;
+  url?: string;
+  createdAt?: string;
+  platform: 'hn' | 'reddit' | 'github';
+}
+
+export interface HistoryContextRef {
+  itemId: string;
+  title: string;
+  publishedAt: string;
+  sourceName: string;
+  summary?: string;
+}
+
+export interface ItemHistoryContext {
+  summary: string;
+  relatedItems: HistoryContextRef[];
+  updatedAt?: string;
 }
 
 export interface CategoryScore {
@@ -125,6 +167,13 @@ export interface IntelItem {
   aiScore?: number;
   aiScoreReason?: string;
   aiEnriched?: boolean;
+  profileId?: string;
+  stage1Score?: number; // 0 - 10 scale
+  stage1Reason?: string;
+  stage1Passed?: boolean;
+  historyContext?: ItemHistoryContext | null;
+  communityComments?: CommunityComment[];
+  fulltextFetched?: boolean;
   status: 'new' | 'processing' | 'ready' | 'failed';
   duplicateSources: DuplicateSourceRef[];
   // User state
@@ -185,6 +234,32 @@ export interface AppSettings {
   passwordEnabled: boolean;
   autoSyncEnabled: boolean;
   syncConcurrency: number;
+  twoStageFunnelEnabled?: boolean;
+  digestBilingual?: boolean;
+  digestMaxTotal?: number;
+  digestMaxPerCategory?: number;
+  autoFetchFullText?: boolean;
+  mcpEnabled?: boolean;
+}
+
+export interface McpConfigPublic {
+  enabled: boolean;
+  hasToken: boolean;
+  maskedToken: string;
+  endpointPath: string;
+  toolsCount: number;
+}
+
+export interface TwoStageFunnelResult {
+  screened: number;
+  passed: number;
+  filteredOut: number;
+  enriched: number;
+  failed: number;
+  usedAi: boolean;
+  modelUsed: string;
+  profileBreakdown?: Record<string, { screened: number; passed: number }>;
+  lastError: string | null;
 }
 
 export interface DigestItemRef {
@@ -194,6 +269,7 @@ export interface DigestItemRef {
   sourceName: string;
   sourceType: SourceType;
   primaryCategory: string;
+  profileId?: string;
   summary: string;
   keyPoints: string[];
   whyRecommended: string;
@@ -203,7 +279,9 @@ export interface DigestItemRef {
 
 export interface DigestTrendCluster {
   theme: string;
+  themeEn?: string;
   summary: string;
+  summaryEn?: string;
   itemIds: string[];
 }
 
@@ -213,13 +291,19 @@ export interface DailyDigest {
   periodEnd: string;
   generatedAt: string;
   headline: string;
+  headlineEn?: string;
   overview: string;
+  overviewEn?: string;
+  languageMode?: 'zh' | 'bilingual';
   usedAi?: boolean;
   modelUsed?: string;
   keyTrends?: DigestTrendCluster[];
   actionItems?: string[];
+  actionItemsEn?: string[];
   editorNote?: string;
+  editorNoteEn?: string;
   categoryHighlights?: Record<string, string>;
+  appliedQuotas?: Record<string, number>;
   mustRead: DigestItemRef[];
   quickBrowse: Record<string, DigestItemRef[]>;
   readLater: DigestItemRef[];
